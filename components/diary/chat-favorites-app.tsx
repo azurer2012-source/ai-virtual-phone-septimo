@@ -5,7 +5,8 @@ import { ChevronLeft } from "lucide-react";
 import { CHAT_FAVORITES_UPDATED, groupChatFavorites, loadChatFavorites, removeChatFavorite, type ChatFavorite } from "@/lib/chat-favorites";
 import { loadChatContacts, loadChatSessions } from "@/lib/chat-storage";
 import { loadCharacters } from "@/lib/character-storage";
-import { FavoriteContent, favoritePreview } from "./favorite-content";
+import { FavoriteScrap } from "./favorite-scrap";
+import { FavoriteContent } from "./favorite-content";
 import { FavoriteAudio } from "./favorite-audio";
 
 export function ChatFavoritesApp({ onBack }: { onBack: () => void }) {
@@ -45,10 +46,10 @@ export function ChatFavoritesApp({ onBack }: { onBack: () => void }) {
         {message.mediaType === "audio" && <FavoriteAudio message={message} />}
         {message.mediaUrl && message.mediaType === "video" && <video controls src={message.mediaUrl} style={{ maxWidth: "100%" }} />}
         <small style={{ fontSize: "calc(11px * var(--app-text-scale, 1))", opacity: 0.65 }}>{new Date(message.createdAt).toLocaleString()}</small>
-      </article>)}<button className="ui-btn" onClick={async () => { if (!window.confirm("取消这条收藏？原聊天不会删除。")) return; try { await removeChatFavorite(selected.id); setSelected(null); } catch { setError("取消收藏失败，请重试。"); } }}>取消收藏</button></div> : folder ? <div className="diary-entry-list">
-        {folder.items.map(item => <button className="diary-entry-card" key={item.id} onClick={() => { setError(""); setSelected(item); }}>
-          <span className="diary-entry-card-kicker">FAVORITE</span><strong>{item.title}</strong><span className="diary-entry-card-text">{favoritePreview(item.messages[0]?.content || "媒体消息")}</span><span className="diary-entry-card-meta">{item.messages.length} 条 · {item.mode === "offline" ? "线下" : "线上"} · {new Date(item.createdAt).toLocaleString()}</span>
-        </button>)}
+      </article>)}<button className="ui-btn" onClick={async () => { if (!window.confirm("取消这条收藏？原聊天不会删除。")) return; try { await removeChatFavorite(selected.id); setSelected(null); } catch { setError("取消收藏失败，请重试。"); } }}>取消收藏</button></div> : folder ? <div className="favorite-scraps">
+        {folder.items.map(item => (
+          <FavoriteScrap key={item.id} item={item} onOpen={() => { setError(""); setSelected(item); }} />
+        ))}
       </div> : <>
         {!folders.length && <p className="diary-entry-empty-line">还没有收藏。在聊天气泡菜单中选择“收藏”，也可以多选后合并收藏。</p>}
         <PhotoShelf cards={folders.map(book => {

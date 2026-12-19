@@ -1,0 +1,129 @@
+.chat-favorites-app:has(.favorite-scraps) { background: #efede7; }
+.chat-favorites-app .favorite-scraps {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 15px;
+  padding: 10px 3px 24px;
+  max-width: 560px;
+  margin: auto;
+}
+.favorite-scraps .favorite-scrap {
+  --rule: rgba(99, 124, 140, .13);
+  --grain: url("/diary/fibres.webp");
+  --edge: url("/diary/tear-0.webp");
+  --paper: #fafaf6;
+  --line: calc(28px * var(--app-text-scale, 1));
+  display: block;
+  position: relative;
+  padding: 0;
+  border: none;
+  color: #343633;
+  background: transparent;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  filter: drop-shadow(0 1px 1px #42362419) drop-shadow(1px 4px 3px #42362413);
+}
+.favorite-scrap:active { transform: translateY(1px); }
+/* Keep the torn edge a fixed depth when the excerpt grows. */
+.favorite-scrap::before, .favorite-scrap .scrap-paper {
+  --cut: linear-gradient(#000 0 0) top / 100% calc(100% - 17px) no-repeat,
+         var(--edge) bottom / 100% 18px no-repeat;
+  -webkit-mask: var(--cut);
+  mask: var(--cut);
+}
+.favorite-scrap::before {
+  content: "";
+  position: absolute;
+  inset: 12px 0 -3px;
+  background: #fffefa;
+  transform: scaleX(-1);
+}
+.favorite-scrap .scrap-paper {
+  display: block;
+  position: relative;
+  padding: 17px 7% 28px;
+  background: var(--paper);
+}
+.scrap-paper::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: var(--grain) 0 0 / 175px;
+  mix-blend-mode: multiply;
+  opacity: .075;
+}
+.favorite-scrap:nth-child(4n+1) .scrap-paper {
+  background:
+    linear-gradient(var(--rule) 1px,transparent 1px) 0 3px / 14px 14px,
+    linear-gradient(90deg,var(--rule) 1px,transparent 1px) 5px 0 / 14px 14px,
+    var(--paper);
+}
+.favorite-scrap:nth-child(4n+2) {
+  --edge: url("/diary/tear-1.webp");
+  --paper: #fff6df;
+}
+.favorite-scrap:nth-child(4n+2) .scrap-paper {
+  padding-top: 26px;
+  --holes: radial-gradient(circle at 50% 9px, transparent 2.5px, #000 3px) center top / 15px 100% repeat-x;
+  -webkit-mask: var(--holes), var(--cut);
+  -webkit-mask-composite: source-in, source-over;
+  mask: var(--holes), var(--cut);
+  mask-composite: intersect, add;
+}
+.favorite-scrap:nth-child(even) .scrap-excerpt {
+  background: linear-gradient(transparent calc(100% - 1px), #82795938 0) 0 0 / 100% var(--line);
+}
+.favorite-scrap:nth-child(4n+3) {
+  --edge: url("/diary/tear-2.webp");
+  --paper: linear-gradient(101deg, #fdfbf4 43%, #f8f6ef 49%, #fefcf6 50%, #fbf9f2 57%);
+}
+.favorite-scrap:nth-child(4n) {
+  --edge: url("/diary/tear-3.webp");
+  --paper: linear-gradient(90deg, transparent 5%, #bd746c66 5% calc(5% + 1px),transparent 0), #f7eee4;
+}
+.scrap-stamp, .scrap-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: calc(11px * var(--app-text-scale, 1));
+  color: #736f64;
+}
+.scrap-stamp time {
+  font-family: ui-monospace, monospace;
+  letter-spacing: .045em;
+  word-spacing: .32em;
+}
+.scrap-stamp .diary-paper-doodle {
+  flex: none;
+  width: 27px;
+  height: 27px;
+  margin: -3px 0 -3px auto;
+  stroke-width: 1.8;
+  color: #a48550;
+}
+.scrap-stamp .diary-paper-doodle-smile { color: #686f80; }
+.scrap-stamp :is(.diary-paper-doodle-leaf, .diary-paper-doodle-seedling) { color: #738065; }
+.scrap-excerpt {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+  font-size: calc(15px * var(--app-text-scale, 1));
+  line-height: var(--line);
+  margin: 10px 0 14px;
+}
+.scrap-footer > :first-child { flex: none; }
+.scrap-signature {
+  color: #545c6e;
+  font-family: "NoteWall Ximai", sans-serif;
+  font-size: calc(17px * var(--app-text-scale, 1));
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
