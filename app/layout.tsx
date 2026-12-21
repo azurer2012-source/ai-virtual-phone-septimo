@@ -6,6 +6,7 @@ import { ChatReasoningVisibilityController } from "@/components/chat-reasoning-v
 import { CSSImportEnhancer } from "@/components/css-import-enhancer";
 import { PWAManifestInjector } from "@/components/pwa-manifest-injector";
 import { PWARegistrar } from "@/components/pwa-registrar";
+import { SPLASH_INITIAL_SCRIPT, SPLASH_INITIAL_STYLE } from "@/components/splash-config";
 import "../styles/fonts.css";
 import "./globals.css";
 
@@ -30,6 +31,8 @@ export default function RootLayout({
   return (
     <html lang="zh-CN">
       <head>
+        <style id="splash-initial-background" dangerouslySetInnerHTML={{ __html: SPLASH_INITIAL_STYLE }} />
+        <script dangerouslySetInnerHTML={{ __html: SPLASH_INITIAL_SCRIPT }} />
         <link rel="manifest" href="/manifest.webmanifest" crossOrigin="use-credentials" />
         <meta name="theme-color" content="#f8f7f2" />
         <link rel="apple-touch-icon" href="/icon-192.png" />
