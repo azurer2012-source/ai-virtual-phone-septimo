@@ -52,7 +52,7 @@ export const SPLASH_TRANSITION = {
 export const SPLASH_PRESETS: Record<SplashPeriod, SplashThemePreset> = {
   day: {
     period: "day",
-    imageSrc: "/images/splash-day.jpg",
+    imageSrc: "/images/splash-day-hd-v1.webp",
     fallbackBg: "#d9dad5",
     objectPositionY: 50,
     warmGlowOpacity: 0.1,
@@ -75,7 +75,7 @@ export const SPLASH_PRESETS: Record<SplashPeriod, SplashThemePreset> = {
   },
   night: {
     period: "night",
-    imageSrc: "/images/splash-night.jpg",
+    imageSrc: "/images/splash-night-hd-v1.webp",
     fallbackBg: "#1e2a36",
     objectPositionY: 50,
     warmGlowOpacity: 0,
