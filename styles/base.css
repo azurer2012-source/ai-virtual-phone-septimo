@@ -302,6 +302,7 @@ a {
   pointer-events: none;
 }
 
+.fs-splash-image,
 .fs-splash-bg,
 .fs-splash-canvas {
   position: absolute;
@@ -314,9 +315,14 @@ a {
   background-size: cover;
   background-repeat: no-repeat;
 }
+.fs-splash-image {
+  visibility: hidden;
+}
+.fs-splash-image.is-ready {
+  visibility: visible;
+}
 .fs-splash-canvas {
   opacity: 0;
-  transition: opacity 0.25s ease;
 }
 
 .fs-splash-title-wrap {

@@ -114,18 +114,17 @@ export function SplashAnimation({
       data-period={period ?? undefined}
       style={stageVars}
     >
-      {/* 兜底底图层（WebGL 首帧就绪前保证无缝显示） */}
-      <div
-        className="fs-splash-bg"
-        style={{
-          backgroundImage: period ? `url('${preset.imageSrc}')` : undefined,
-          backgroundPosition: `center ${preset.objectPositionY}%`,
-        }}
-        aria-hidden="true"
-      />
-
-      {/* 双图柔焦混合水雾 WebGL 画布 */}
-      <canvas ref={canvasRef} className="fs-splash-canvas" aria-hidden="true" />
+      {/* 首帧完成后一起显示底图和雾面，渲染失败时显示同组底图兜底。 */}
+      <div className={`fs-splash-image${started ? " is-ready" : ""}`} aria-hidden="true">
+        <div
+          className="fs-splash-bg"
+          style={{
+            backgroundImage: period ? `url('${preset.imageSrc}')` : undefined,
+            backgroundPosition: `center ${preset.objectPositionY}%`,
+          }}
+        />
+        <canvas ref={canvasRef} className="fs-splash-canvas" />
+      </div>
 
       {/* 电影感模糊浸出标题：float · septimo */}
       <div className={`fs-splash-title-wrap${started ? " is-started" : ""}`}>
