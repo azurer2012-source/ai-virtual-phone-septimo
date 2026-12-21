@@ -316,10 +316,11 @@ a {
   background-repeat: no-repeat;
 }
 .fs-splash-image {
-  visibility: hidden;
+  opacity: 0;
+  transition: opacity 450ms ease-out;
 }
 .fs-splash-image.is-ready {
-  visibility: visible;
+  opacity: 1;
 }
 .fs-splash-canvas {
   opacity: 0;
@@ -434,6 +435,7 @@ a {
 
 @media (prefers-reduced-motion: reduce) {
   .fs-splash-stage,
+  .fs-splash-image,
   .fs-splash-title-wrap,
   .fs-splash-enter {
     transition: none !important;
