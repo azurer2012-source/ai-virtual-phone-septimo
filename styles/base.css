@@ -63,6 +63,24 @@ a {
   background: var(--c-input);
 }
 
+.splash-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  overflow: hidden;
+  background: var(--c-page-body-bg, #f1f2f6);
+  transition-property: opacity;
+  transition-timing-function: ease;
+}
+
+.splash-layer.is-exiting {
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .splash-layer { transition: none; }
+}
+
 .splash-shell-wrap {
   gap: 0;
   width: var(--phone-total-width);
@@ -263,4 +281,3 @@ a {
   .xl\:text-5xl { font-size: calc(48px*var(--app-text-scale,1)); }
   .xl\:text-6xl { font-size: calc(60px*var(--app-text-scale,1)); }
 }
-

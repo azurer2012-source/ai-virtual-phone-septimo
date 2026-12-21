@@ -1,133 +1,322 @@
 "use client";
 
-import { useEffect, useId, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { ArrowRight } from "lucide-react";
+import {
+  resolveSplashPeriod,
+  SPLASH_PRESETS,
+  SPLASH_TRANSITION,
+  type SplashPeriod,
+} from "./splash-config";
+import { renderSplashMistGlass } from "./splash-mist-webgl";
 
-// Angellita by Bluestype Studio: personal-use title outlines, approved design.
-import { startRainGlass } from "./rainflower-webgl";
+interface SplashAnimationProps {
+  ready?: boolean;
+  exiting?: boolean;
+  onEnter?: () => void;
+}
 
-const PEN_STROKES = [
-  {
-    "d": "M89 137 C101 110 123 69 132 73 C145 81 103 125 90 135 C94 153 102 194 87 210 C62 227 70 184 89 137 C107 144 127 138 142 129",
-    "delay": "0s",
-    "duration": "0.46s"
-  },
-  {
-    "d": "M140 130 C150 96 170 53 180 57 C194 62 152 118 142 129 C134 172 157 156 187 137",
-    "delay": "0.42s",
-    "duration": "0.35s"
-  },
-  {
-    "d": "M190 132 C200 111 213 120 208 137 C203 165 179 157 186 139 C188 129 194 130 197 137 C210 148 228 138 239 131",
-    "delay": "0.74s",
-    "duration": "0.3s"
-  },
-  {
-    "d": "M238 135 C259 107 268 130 252 143 C225 174 225 152 238 135 C248 124 262 131 268 122 C259 141 258 158 269 157 C279 155 294 144 311 133",
-    "delay": "1.01s",
-    "duration": "0.36s"
-  },
-  {
-    "d": "M341 54 C325 85 305 130 310 150 C314 171 342 145 361 128",
-    "delay": "1.34s",
-    "duration": "0.3s"
-  },
-  {
-    "d": "M293 81 C315 58 348 94 377 74",
-    "delay": "1.64s",
-    "duration": "0.18s"
-  }
-];
-const LETTER_OUTLINES = [
-  "M80.634765625 214.0625Q69.62890625 214.0625 69.62890625 197.9296875Q69.62890625 171.884765625 94.990234375 118.837890625Q118.232421875 72.353515625 130.7421875 71.533203125Q136.2109375 72.353515625 136.2109375 77.001953125Q136.2109375 86.9140625 112.01171875 114.462890625Q101.62109375 126.15234375 94.6484375 133.193359375Q100.25390625 137.08984375 112.763671875 137.08984375Q124.248046875 137.08984375 140.859375 128.271484375L141.6796875 128.06640625Q144.208984375 128.06640625 144.208984375 130.048828125Q144.208984375 131.484375 142.978515625 132.099609375Q126.298828125 141.259765625 114.19921875 141.259765625Q100.322265625 141.19140625 93.96484375 137.705078125Q97.9296875 159.443359375 97.9296875 176.0546875Q97.9296875 214.0625 80.634765625 214.0625ZM81.044921875 209.619140625Q84.66796875 209.619140625 87.265625 206.6796875Q93.69140625 198.134765625 93.69140625 180.29296875Q93.69140625 160.60546875 90.068359375 140.5078125Q74.072265625 179.609375 74.072265625 198.544921875Q74.072265625 209.619140625 81.044921875 209.619140625ZM97.451171875 124.1015625Q131.8359375 87.255859375 131.8359375 77.34375Q131.8359375 76.11328125 130.400390625 76.11328125Q126.845703125 76.11328125 118.4375 87.32421875Q110.029296875 98.53515625 98.88671875 120.546875Z",
-  "M149.9375 156.640625Q144.400390625 156.640625 141.7001953125 152.2998046875Q139.0 147.958984375 139.0 141.259765625Q139.0 125.263671875 148.16015625 101.1328125Q155.1328125 82.744140625 163.7119140625 68.73046875Q172.291015625 54.716796875 178.6484375 54.716796875H178.990234375Q184.458984375 54.716796875 184.458984375 61.34765625Q184.458984375 73.92578125 159.37109375 110.224609375Q148.84375 125.46875 143.921875 131.416015625Q143.23828125 134.90234375 143.23828125 140.64453125Q143.23828125 152.265625 150.34765625 152.265625Q161.080078125 152.265625 190.884765625 127.9296875Q191.36328125 127.451171875 191.841796875 127.451171875Q193.140625 127.451171875 193.755859375 128.203125Q194.37109375 128.955078125 194.37109375 129.70703125Q194.37109375 130.732421875 193.6875 131.416015625Q164.9765625 155.615234375 149.9375 156.640625ZM146.041015625 121.298828125Q180.2890625 74.19921875 180.2890625 61.416015625Q180.2890625 60.390625 179.810546875 59.6728515625Q179.33203125 58.955078125 178.6484375 58.955078125Q175.50390625 58.955078125 169.146484375 68.59375Q153.62890625 92.24609375 146.041015625 121.298828125Z",
-  "M193.755859375 157.32421875Q188.150390625 157.32421875 185.89453125 155.205078125Q182.33984375 151.9921875 182.33984375 147.275390625Q182.33984375 137.705078125 190.953125 129.70703125V128.955078125Q193.892578125 120.13671875 202.095703125 120.13671875Q210.3671875 120.13671875 210.3671875 131.826171875Q210.3671875 135.380859375 209.13671875 139.482421875Q218.638671875 138.798828125 238.94140625 128.61328125L239.8984375 128.4765625Q241.12890625 128.544921875 241.67578125 129.365234375Q242.22265625 130.185546875 242.22265625 130.6640625Q242.154296875 131.89453125 241.060546875 132.8515625Q218.638671875 143.65234375 207.76953125 144.0625Q207.427734375 145.4296875 206.67578125 146.455078125Q201.822265625 156.640625 193.755859375 157.32421875ZM193.755859375 152.8125Q199.01953125 152.40234375 202.84765625 144.74609375L203.189453125 144.0625Q193.55078125 142.96875 190.953125 135.99609375Q186.578125 141.46484375 186.578125 146.865234375Q186.578125 152.8125 192.798828125 152.8125ZM204.625 139.82421875Q205.9921875 135.244140625 205.9921875 131.7578125Q205.9921875 124.375 201.75390625 124.375Q196.83203125 124.51171875 195.123046875 130.390625V130.732421875L194.78125 131.416015625Q194.78125 135.244140625 196.7294921875 137.1923828125Q198.677734375 139.140625 204.625 139.82421875Z",
-  "M268.416015625 156.640625Q259.87109375 156.640625 259.87109375 146.455078125Q259.87109375 140.439453125 263.15234375 131.07421875Q240.73046875 155.615234375 233.7578125 155.615234375Q229.109375 155.615234375 229.109375 149.873046875Q229.109375 144.19921875 234.236328125 135.791015625Q243.806640625 120.13671875 253.650390625 120.13671875Q256.453125 120.13671875 258.9140625 121.9140625Q261.375 123.69140625 262.46875 125.46875Q266.501953125 120.068359375 268.34765625 120.068359375Q270.53515625 120.068359375 270.53515625 122.119140625Q270.53515625 123.896484375 268.7578125 128.4765625Q264.177734375 140.5078125 264.177734375 146.591796875Q264.177734375 150.830078125 265.408203125 151.6162109375Q266.638671875 152.40234375 269.099609375 152.40234375Q278.806640625 152.40234375 309.021484375 128.271484375L310.388671875 127.9296875Q311.482421875 127.9296875 311.9951171875 128.818359375Q312.5078125 129.70703125 312.37109375 130.390625L311.482421875 131.7578125Q280.65234375 156.640625 268.416015625 156.640625ZM234.099609375 151.4453125Q237.791015625 151.4453125 259.32421875 128.955078125Q257.205078125 124.716796875 252.966796875 124.6484375Q250.505859375 124.6484375 247.361328125 127.24609375Q241.755859375 131.7578125 237.7568359375 138.525390625Q233.7578125 145.29296875 233.7578125 151.376953125Z",
-  "M317.498046875 158.41796875Q306.697265625 158.41796875 306.697265625 143.65234375Q306.697265625 129.296875 316.677734375 104.140625Q322.009765625 90.7421875 327.341796875 79.052734375Q319.138671875 77.48046875 313.123046875 77.48046875Q302.185546875 77.48046875 294.4609375 85.205078125Q293.3671875 85.95703125 292.751953125 85.95703125Q290.6328125 85.95703125 290.6328125 83.76953125Q290.6328125 82.744140625 290.974609375 81.9921875Q300.408203125 73.310546875 312.029296875 73.310546875Q320.369140625 73.37890625 329.255859375 74.951171875Q334.109375 64.697265625 338.962890625 55.810546875Q339.578125 54.51171875 341.013671875 54.51171875Q341.970703125 54.51171875 342.4833984375 55.5029296875Q342.99609375 56.494140625 342.99609375 56.904296875L342.791015625 57.861328125Q337.732421875 67.2265625 333.5625 75.83984375L338.826171875 77.0703125Q352.908203125 80.693359375 361.453125 80.693359375Q370.06640625 80.693359375 375.740234375 74.74609375Q376.35546875 73.994140625 377.44921875 73.994140625Q379.568359375 73.994140625 379.568359375 76.044921875L379.2265625 77.48046875Q371.43359375 85.205078125 361.248046875 85.205078125Q351.677734375 85.205078125 337.1171875 81.376953125Q334.24609375 80.625 331.580078125 80.009765625Q323.171875 97.646484375 318.455078125 111.66015625Q311.00390625 133.9453125 311.00390625 143.173828125Q311.00390625 153.701171875 316.951171875 153.701171875Q323.58203125 153.701171875 333.69921875 147.6171875Q343.81640625 141.533203125 359.94921875 128.33984375Q360.6328125 127.587890625 361.7265625 127.587890625Q363.50390625 127.587890625 363.50390625 129.98046875Q363.50390625 130.732421875 362.751953125 131.416015625Q330.896484375 158.41796875 317.498046875 158.41796875Z"
-];
+const PHRASE_GROUPS = [
+  { text: "float", baseDelay: 0.08, step: 0.09 },
+  { text: " · ", baseDelay: 0.62, step: 0.05 },
+  { text: "septimo", baseDelay: 0.86, step: 0.085 },
+] as const;
 
-export function SplashAnimation({ ready = true }: { ready?: boolean }) {
-  const maskId = "rainflower-" + useId().replace(/:/g, "");
-  const [written, setWritten] = useState(false);
+export function SplashAnimation({
+  ready = true,
+  exiting = false,
+  onEnter,
+}: SplashAnimationProps) {
+  const [period, setPeriod] = useState<SplashPeriod | null>(null);
+  const preset = SPLASH_PRESETS[period ?? "day"];
   const [started, setStarted] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
   useEffect(() => {
-    if (!ready) return;
-    let cancelled = false;
-    let stopRain = () => {};
-    let frameOne = 0, frameTwo = 0, settle = 0;
-    const begin = () => {
-      if (cancelled || document.visibilityState === "hidden") return;
-      frameOne = window.requestAnimationFrame(() => {
-        frameTwo = window.requestAnimationFrame(() => {
-          settle = window.setTimeout(() => {
-            if (cancelled || document.visibilityState === "hidden") return;
-            setWritten(window.matchMedia("(prefers-reduced-motion: reduce)").matches);
-            setStarted(true);
-          }, 120);
+    setPeriod(resolveSplashPeriod());
+    void document.fonts?.load('400 18px "Cormorant Garamond"').catch(() => undefined);
+  }, []);
+
+  const letters = useMemo(() => {
+    const result: Array<{ char: string; delay: number; key: string }> = [];
+    PHRASE_GROUPS.forEach((group, gIdx) => {
+      Array.from(group.text).forEach((char, cIdx) => {
+        result.push({
+          char,
+          delay: Number((group.baseDelay + cIdx * group.step).toFixed(3)),
+          key: `${gIdx}-${cIdx}`,
         });
       });
-    };
-    let decoded = false;
-    const onVisible = () => { if (decoded) begin(); };
-    const image = new Image();
-    image.src = "/images/splash-lightrain-v2.webp";
-    const softImage = new Image();
-    softImage.src = "/images/splash-lightrain-soft-v2.webp";
-    void Promise.all([image.decode(), softImage.decode()]).catch(() => undefined).then(() => {
-      if (cancelled) return;
-      if (canvasRef.current && image.naturalWidth && softImage.naturalWidth && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) stopRain = startRainGlass(canvasRef.current, image, softImage);
-      decoded = true;
-      begin();
     });
-    document.addEventListener("visibilitychange", onVisible);
-    return () => {
-      cancelled = true;
-      stopRain();
-      window.cancelAnimationFrame(frameOne);
-      window.cancelAnimationFrame(frameTwo);
-      window.clearTimeout(settle);
-      document.removeEventListener("visibilitychange", onVisible);
-    };
-  }, [ready]);
+    return result;
+  }, []);
 
   useEffect(() => {
-    if (!started || written) return;
-    const timer = window.setTimeout(() => setWritten(true), 1900);
-    return () => window.clearTimeout(timer);
-  }, [started, written]);
+    if (period === null) return;
+    let cancelled = false;
+    let stopMist = () => {};
+    let raf1 = 0;
+    let raf2 = 0;
+
+    const img = new Image();
+    img.src = preset.imageSrc;
+
+    const decodePromise =
+      typeof img.decode === "function"
+        ? img.decode().catch(() => undefined)
+        : new Promise<void>((resolve) => {
+            img.onload = () => resolve();
+            img.onerror = () => resolve();
+          });
+
+    void decodePromise.then(() => {
+      if (cancelled) return;
+      if (canvasRef.current && img.naturalWidth > 0) {
+        stopMist = renderSplashMistGlass(
+          canvasRef.current,
+          img,
+          preset.mist,
+          preset.objectPositionY,
+          preset.warmGlowOpacity
+        );
+      }
+      raf1 = requestAnimationFrame(() => {
+        raf2 = requestAnimationFrame(() => {
+          if (!cancelled) setStarted(true);
+        });
+      });
+    });
+
+    return () => {
+      cancelled = true;
+      stopMist();
+      cancelAnimationFrame(raf1);
+      cancelAnimationFrame(raf2);
+    };
+  }, [preset, period]);
+
+  const stageVars = {
+    "--splash-bg": preset.fallbackBg,
+    "--splash-title-color": preset.titleColor,
+    "--splash-title-shadow": preset.titleShadow,
+    "--splash-btn-bg": preset.buttonBg,
+    "--splash-btn-color": preset.buttonIconColor,
+    "--splash-exit-ms": `${SPLASH_TRANSITION.durationMs}ms`,
+    "--splash-exit-ease": SPLASH_TRANSITION.easing,
+    "--splash-exit-blur": `${SPLASH_TRANSITION.exitBlurPx}px`,
+    "--splash-exit-scale": SPLASH_TRANSITION.exitScale,
+    "--splash-title-exit-y": `${SPLASH_TRANSITION.titleExitOffsetY}px`,
+  } as CSSProperties;
 
   return (
-    <div className="rainflower-stage" aria-hidden="true" style={{ position: "absolute", inset: 0, overflow: "hidden", background: "#a4b4c8", pointerEvents: "none" }}>
-      <div className="rainflower-background" />
-      <canvas ref={canvasRef} className="rainflower-rain" style={{ position: "absolute", inset: 0, width: "100%", height: "100%", opacity: 0 }} />
-      <div className="rainflower-title" style={{ visibility: started ? "visible" : "hidden", color: "#7b88a2", opacity: 0.97, filter: "blur(0.38px)" }}>
-        <svg viewBox="-26.5 0 500 240" className="rainflower-hand" focusable="false">
-          <defs>
-            <mask id={maskId} maskUnits="userSpaceOnUse" maskContentUnits="userSpaceOnUse" x="-100" y="-100" width="700" height="440" style={{ maskType: "luminance" }}>
-              <g fill="none" stroke="white" strokeWidth="13" strokeLinecap="round" strokeLinejoin="round">
-                {PEN_STROKES.map((stroke, index) => <path key={index} className="rainflower-pen" d={stroke.d} pathLength="1" style={{ "--pen-delay": stroke.delay, "--pen-duration": stroke.duration, strokeDasharray: 1, strokeDashoffset: 1, animation: started ? `rainflower-write ${stroke.duration} linear ${stroke.delay} both` : "none" } as CSSProperties} />)}
-              </g>
-            </mask>
-          </defs>
-          <g fill="currentColor" mask={written ? undefined : `url(#${maskId})`}>
-            {LETTER_OUTLINES.map((d, index) => <path key={index} d={d} />)}
-          </g>
-        </svg>
+    <div
+      className={`fs-splash-stage${exiting ? " is-exiting" : ""}`}
+      data-period={period ?? undefined}
+      style={stageVars}
+    >
+      {/* 兜底底图层（WebGL 首帧就绪前保证无缝显示） */}
+      <div
+        className="fs-splash-bg"
+        style={{
+          backgroundImage: period ? `url('${preset.imageSrc}')` : undefined,
+          backgroundPosition: `center ${preset.objectPositionY}%`,
+        }}
+        aria-hidden="true"
+      />
+
+      {/* 双图柔焦混合水雾 WebGL 画布 */}
+      <canvas ref={canvasRef} className="fs-splash-canvas" aria-hidden="true" />
+
+      {/* 电影感模糊浸出标题：float · septimo */}
+      <div className={`fs-splash-title-wrap${started ? " is-started" : ""}`}>
+        <h1 className="fs-splash-title" aria-label="float · septimo">
+          {letters.map((item) => (
+            <span
+              key={item.key}
+              className="fs-splash-char"
+              style={{ animationDelay: `${item.delay}s` }}
+            >
+              {item.char === " " ? " " : item.char}
+            </span>
+          ))}
+        </h1>
       </div>
+
+      {/* 底部无描边半透明圆形进入按钮 */}
+      <button
+        type="button"
+        className={`fs-splash-enter${ready ? " is-ready" : ""}`}
+        onClick={onEnter}
+        disabled={!ready || exiting}
+        aria-label="进入桌面"
+      >
+        <ArrowRight size={18} strokeWidth={1.6} />
+      </button>
+
       <style jsx global>{`
-        .splash-root .rainflower-stage { position:absolute; inset:0; overflow:hidden; background:#a4b4c8; pointer-events:none; }
-        .splash-root .rainflower-background { position:absolute; inset:0; background:url('/images/splash-lightrain-v2.webp') center center / cover no-repeat; }
-        .splash-root .rainflower-title { z-index:2; position:absolute; top:max(14%, calc(env(safe-area-inset-top, 0px) + 48px)); left:0; width:100%; color:#7b88a2; opacity:.97; }
-        .splash-root .rainflower-hand { display:block; width:62%; max-width:292px; height:auto; margin:7px auto 0; overflow:visible; }
-        .splash-root .rainflower-pen { stroke-dasharray:1; stroke-dashoffset:1; }
-        @keyframes rainflower-write { to { stroke-dashoffset:0; } }
-        .splash-root .splash-enter-button { top:81%; bottom:auto; width:64px; height:64px; border:0; border-radius:0; background:transparent; color:#455e8c; box-shadow:none; backdrop-filter:none; -webkit-backdrop-filter:none; -webkit-appearance:none; appearance:none; -webkit-tap-highlight-color:transparent; touch-action:manipulation; transform:translateX(-50%); outline:none; transition:opacity .4s ease; }
-        .splash-root .splash-enter-button svg { width:29px; height:29px; stroke-width:1.7; display:block; overflow:visible; pointer-events:none; transition:transform .18s ease; }
-        .splash-root .splash-enter-button:active { transform:translateX(-50%); }
-        .splash-root .splash-enter-button:active svg { transform:translateX(4px); }
-        .splash-root .splash-enter-button:focus-visible { outline:1px solid #6586a2; outline-offset:-5px; border-radius:50%; }
-        @media (prefers-reduced-motion: reduce) { .splash-root .rainflower-pen { animation:none; stroke-dashoffset:0; } .splash-root .splash-enter-button, .splash-root .splash-enter-button svg { transition:none; } }
+        .fs-splash-stage {
+          position: absolute;
+          inset: 0;
+          overflow: hidden;
+          background: var(--splash-bg);
+          transform-origin: center center;
+          transition:
+            opacity var(--splash-exit-ms) var(--splash-exit-ease),
+            transform var(--splash-exit-ms) var(--splash-exit-ease),
+            filter var(--splash-exit-ms) var(--splash-exit-ease);
+          will-change: opacity, transform, filter;
+        }
+        .fs-splash-stage.is-exiting {
+          opacity: 0;
+          transform: scale(var(--splash-exit-scale));
+          filter: blur(var(--splash-exit-blur));
+          pointer-events: none;
+        }
+
+        .fs-splash-bg,
+        .fs-splash-canvas {
+          position: absolute;
+          inset: 0;
+          width: 100%;
+          height: 100%;
+          pointer-events: none;
+        }
+        .fs-splash-bg {
+          background-size: cover;
+          background-repeat: no-repeat;
+        }
+        .fs-splash-canvas {
+          opacity: 0;
+          transition: opacity 0.25s ease;
+        }
+
+        .fs-splash-title-wrap {
+          position: absolute;
+          top: 26%;
+          left: 50%;
+          z-index: 3;
+          transform: translateX(calc(-50% + 5px));
+          pointer-events: none;
+          transition:
+            opacity calc(var(--splash-exit-ms) * 0.5) var(--splash-exit-ease),
+            transform calc(var(--splash-exit-ms) * 0.55) var(--splash-exit-ease);
+        }
+        .fs-splash-stage.is-exiting .fs-splash-title-wrap {
+          opacity: 0;
+          transform: translate3d(calc(-50% + 5px), var(--splash-title-exit-y), 0);
+        }
+
+        .fs-splash-title {
+          margin: 0;
+          padding-left: 0.16em; /* 自动抵消末尾字距实现视觉居中 */
+          white-space: nowrap;
+          font-family: "Cormorant Garamond", Georgia, serif;
+          font-weight: 400;
+          font-size: 18px;
+          letter-spacing: 0.16em;
+          line-height: 1.7;
+          color: var(--splash-title-color);
+          text-shadow: var(--splash-title-shadow);
+        }
+        .fs-splash-title-wrap.is-started .fs-splash-title {
+          animation: fsSplashFloat 5.6s ease-in-out 2.5s infinite;
+        }
+
+        .fs-splash-char {
+          display: inline-block;
+          opacity: 0;
+          filter: blur(13px);
+          transform: translateY(2px);
+          will-change: opacity, filter, transform;
+        }
+        .fs-splash-title-wrap.is-started .fs-splash-char {
+          animation: fsSplashBlurIn 1.35s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+        }
+
+        @keyframes fsSplashBlurIn {
+          0% {
+            opacity: 0;
+            filter: blur(13px);
+            transform: translateY(2px);
+          }
+          100% {
+            opacity: 1;
+            filter: blur(0px);
+            transform: translateY(0);
+          }
+        }
+        @keyframes fsSplashFloat {
+          0%, 100% {
+            transform: translateY(0px);
+          }
+          50% {
+            transform: translateY(-2.5px);
+          }
+        }
+
+        .fs-splash-enter {
+          position: absolute;
+          left: 50%;
+          bottom: max(9%, calc(env(safe-area-inset-bottom, 0px) + 42px));
+          z-index: 4;
+          width: 44px;
+          height: 44px;
+          border: none;
+          border-radius: 9999px;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          background: var(--splash-btn-bg);
+          color: var(--splash-btn-color);
+          backdrop-filter: blur(10px);
+          -webkit-backdrop-filter: blur(10px);
+          box-shadow: none;
+          cursor: pointer;
+          opacity: 0;
+          transform: translateX(-50%) translateY(6px);
+          transition:
+            opacity 0.55s ease,
+            transform 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+          -webkit-tap-highlight-color: transparent;
+          touch-action: manipulation;
+        }
+        .fs-splash-enter.is-ready {
+          opacity: 1;
+          transform: translateX(-50%) translateY(0);
+        }
+        .fs-splash-enter:focus-visible {
+          outline: 2px solid currentColor;
+          outline-offset: 4px;
+        }
+        .fs-splash-enter:active {
+          transform: translateX(-50%) scale(0.94);
+        }
+        .fs-splash-stage.is-exiting .fs-splash-enter {
+          opacity: 0;
+          transform: translateX(-50%) scale(0.92);
+          transition-duration: 0.35s;
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+          .fs-splash-stage,
+          .fs-splash-title-wrap,
+          .fs-splash-enter {
+            transition: none !important;
+          }
+          .fs-splash-stage.is-exiting {
+            transform: none;
+            filter: none;
+          }
+          .fs-splash-char {
+            opacity: 1;
+            filter: none;
+            transform: none;
+            animation: none !important;
+          }
+          .fs-splash-title {
+            animation: none !important;
+          }
+        }
       `}</style>
     </div>
   );

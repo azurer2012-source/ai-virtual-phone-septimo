@@ -1,7 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { ArrowRight } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 
 import { AccountGate } from "@/components/auth/account-gate";
 import { CloudBackupScheduler } from "@/components/cloud-backup-scheduler";
@@ -11,6 +10,7 @@ import { MediaMaintenanceScheduler } from "@/components/media-maintenance-schedu
 import { DesktopShell } from "./desktop-shell";
 import { OfflinePushRevampAnnouncement } from "./offline-push-revamp-announcement";
 import { SplashAnimation } from "./splash-animation";
+import { SPLASH_TRANSITION } from "./splash-config";
 import { MusicProvider } from "@/lib/music-context";
 import { hydrateKvDb, isKvHydrated } from "@/lib/kv-db";
 import { getThemeAssetMap, readThemeProfile } from "@/lib/theme-storage";
@@ -150,7 +150,7 @@ async function warmBuiltinFonts(shouldStop: () => boolean): Promise<void> {
   await Promise.all(BUILTIN_FONT_LOAD_SPECS.map((spec) => document.fonts.load(spec).catch(() => [])));
 }
 
-function SplashScreen({ ready = false, onEnter }: { ready?: boolean; onEnter?: () => void }) {
+function SplashScreen({ ready = false, exiting = false, onEnter }: { ready?: boolean; exiting?: boolean; onEnter?: () => void }) {
   return (
     <main className="app-root splash-root">
       <section
@@ -160,16 +160,7 @@ function SplashScreen({ ready = false, onEnter }: { ready?: boolean; onEnter?: (
         <div className="phone-case">
           <div className="phone-frame">
             <div className="phone-shell splash-phone-screen">
-              <SplashAnimation ready={ready} />
-              <button
-                type="button"
-                className={ready ? "splash-enter-button splash-enter-button-show" : "splash-enter-button"}
-                onClick={onEnter}
-                disabled={!ready}
-                aria-label="Enter"
-              >
-                <ArrowRight size={18} strokeWidth={1.8} />
-              </button>
+              <SplashAnimation ready={ready} exiting={exiting} onEnter={onEnter} />
             </div>
           </div>
         </div>
@@ -231,8 +222,21 @@ export function MainApp() {
   const [preparedDesktopTheme, setPreparedDesktopTheme] = useState<PreparedDesktopTheme | null>(null);
   const [hydrated, setHydrated] = useState(false);
   const [splashDismissed, setSplashDismissed] = useState(false);
+  const [splashExiting, setSplashExiting] = useState(false);
+  const desktopRef = useRef<HTMLElement>(null);
   const [kvHydrateFailed, setKvHydrateFailed] = useState(false);
   const [initAttempt, setInitAttempt] = useState(0);
+
+  useEffect(() => {
+    if (!splashExiting || splashDismissed) return;
+    const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const timer = window.setTimeout(() => setSplashDismissed(true), reduced ? 0 : SPLASH_TRANSITION.durationMs);
+    return () => window.clearTimeout(timer);
+  }, [splashExiting, splashDismissed]);
+
+  useEffect(() => {
+    if (splashDismissed && splashExiting) desktopRef.current?.focus({ preventScroll: true });
+  }, [splashDismissed, splashExiting]);
 
   useEffect(() => {
     let cancelled = false;
@@ -309,22 +313,29 @@ export function MainApp() {
 
   return (
     <AccountGate>
-      {!splashDismissed ? (
-        <SplashScreen ready={hydrated} onEnter={() => setSplashDismissed(true)} />
-      ) : (
-        <main className="app-root">
+      {(splashDismissed || splashExiting) && (
+        <main className="app-root" ref={desktopRef} tabIndex={-1} inert={!splashDismissed}>
           <MusicProvider>
             <DesktopShell
               initialThemeProfile={preparedDesktopTheme?.profile}
               initialThemeAssets={preparedDesktopTheme?.assets}
             />
+            {splashDismissed && <>
             <OfflinePushRevampAnnouncement />
             <CloudBackupScheduler />
             <RealityBridgeScheduler />
             <MemorySummaryScheduler />
             <MediaMaintenanceScheduler />
+            </>}
           </MusicProvider>
         </main>
+      )}
+      {!splashDismissed && (
+        <div className={`splash-layer${splashExiting ? " is-exiting" : ""}`} style={{ transitionDuration: `${SPLASH_TRANSITION.durationMs}ms` }}>
+          <SplashScreen ready={hydrated} exiting={splashExiting} onEnter={() => {
+            if (hydrated && !splashExiting) setSplashExiting(true);
+          }} />
+        </div>
       )}
     </AccountGate>
   );
