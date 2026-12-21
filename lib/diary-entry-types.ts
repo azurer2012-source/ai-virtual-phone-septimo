@@ -45,12 +45,14 @@ export type DiaryEntryTimerSettings = {
   enabled: boolean;
   intervalHours: number;
   characterIds: string[];
-  lastRunAtByCharacter: Record<string, string>;
+  lastSuccessAtByCharacter: Record<string, string>;
+  retries: Record<string, { failures: number; nextAt: number }>;
 };
 
 export const DEFAULT_DIARY_ENTRY_TIMER_SETTINGS: DiaryEntryTimerSettings = {
   enabled: false,
   intervalHours: 24,
   characterIds: [],
-  lastRunAtByCharacter: {},
+  lastSuccessAtByCharacter: {},
+  retries: {},
 };

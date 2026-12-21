@@ -16,6 +16,10 @@ function emit(): void {
   });
 }
 
+export function isDiaryGenerating(characterId: string): boolean {
+  return inFlight.has(characterId);
+}
+
 export function beginDiaryGeneration(characterId: string): void {
   inFlight.add(characterId);
   emit();

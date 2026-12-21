@@ -246,6 +246,10 @@ export function createDiaryEntry(input: DiaryEntryInput): DiaryEntry {
     updatedAt: now,
   };
   saveDiaryEntries([entry, ...loadDiaryEntries()]);
+  const settings = loadDiaryEntryTimerSettings();
+  settings.lastSuccessAtByCharacter[entry.characterId] = now;
+  delete settings.retries[entry.characterId];
+  writeDiaryTimerState(settings);
   return entry;
 }
 
@@ -254,32 +258,60 @@ export function deleteDiaryEntry(id: string): void {
   saveDiaryEntries(loadDiaryEntries().filter(entry => entry.id !== id));
 }
 
-export function loadDiaryEntryTimerSettings(): DiaryEntryTimerSettings {
-  if (typeof window === "undefined") return DEFAULT_DIARY_ENTRY_TIMER_SETTINGS;
+// Older versions stamped attempts (including failures). Only saved entries
+// provide reliable success times when upgrading.
+function recoverDiarySuccessTimes(): Record<string, string> {
+  const times: Record<string, string> = {};
+  for (const entry of loadDiaryEntries()) {
+    const time = Date.parse(entry.createdAt);
+    const previous = Date.parse(times[entry.characterId]);
+    if (Number.isFinite(time) && (!Number.isFinite(previous) || time > previous)) {
+      times[entry.characterId] = entry.createdAt;
+    }
+  }
+  return times;
+}
+
+export function loadDiaryEntryTimerSettings(persistMigration = false): DiaryEntryTimerSettings {
+  const defaults = { ...DEFAULT_DIARY_ENTRY_TIMER_SETTINGS, lastSuccessAtByCharacter: {}, retries: {} };
+  if (typeof window === "undefined") return defaults;
   try {
     const raw = kvGet(TIMER_KEY);
-    if (!raw) return DEFAULT_DIARY_ENTRY_TIMER_SETTINGS;
-    const parsed = JSON.parse(raw) as Partial<DiaryEntryTimerSettings>;
-    const lastRunAtByCharacter = parsed.lastRunAtByCharacter && typeof parsed.lastRunAtByCharacter === "object"
-      ? Object.fromEntries(Object.entries(parsed.lastRunAtByCharacter).map(([key, value]) => [key, String(value)]))
-      : {};
-    return {
+    const parsed = JSON.parse(raw || "{}") as Partial<DiaryEntryTimerSettings>;
+    const settings = {
       enabled: Boolean(parsed.enabled),
       intervalHours: Math.max(1, Math.min(720, Number(parsed.intervalHours) || 24)),
       characterIds: Array.isArray(parsed.characterIds) ? parsed.characterIds.map(String).filter(Boolean) : [],
-      lastRunAtByCharacter,
+      lastSuccessAtByCharacter: parsed.lastSuccessAtByCharacter ?? recoverDiarySuccessTimes(),
+      retries: parsed.retries ?? {},
     };
+    if (persistMigration && !parsed.lastSuccessAtByCharacter && (raw || kvGet(ENTRIES_KEY))) {
+      writeDiaryTimerState(settings);
+    }
+    return settings;
   } catch {
-    return DEFAULT_DIARY_ENTRY_TIMER_SETTINGS;
+    return defaults;
   }
 }
 
 export function saveDiaryEntryTimerSettings(settings: DiaryEntryTimerSettings): void {
+  // The settings panel may still hold a snapshot from before a manual save.
+  const latest = loadDiaryEntryTimerSettings();
+  writeDiaryTimerState({
+    ...latest,
+    enabled: settings.enabled,
+    intervalHours: settings.intervalHours,
+    characterIds: settings.characterIds,
+  });
+}
+
+export function writeDiaryTimerState(settings: DiaryEntryTimerSettings): void {
   if (typeof window === "undefined") return;
   kvSet(TIMER_KEY, JSON.stringify({
     enabled: Boolean(settings.enabled),
     intervalHours: Math.max(1, Math.min(720, Number(settings.intervalHours) || 24)),
     characterIds: settings.characterIds,
-    lastRunAtByCharacter: settings.lastRunAtByCharacter,
+    lastSuccessAtByCharacter: settings.lastSuccessAtByCharacter,
+    retries: settings.retries,
   }));
 }

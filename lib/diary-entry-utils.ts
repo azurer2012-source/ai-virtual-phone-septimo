@@ -123,9 +123,8 @@ function normalizeBlocks(value: unknown, fallbackBody: string): DiaryEntryBlock[
     .filter(Boolean)
     .slice(0, 10);
 
-  return paragraphs.length > 0
-    ? paragraphs.map(text => ({ type: "paragraph", text }))
-    : [{ type: "paragraph", text: "今天也留下了一点痕迹。" }];
+  if (!paragraphs.length) throw new Error("日记生成结果为空。");
+  return paragraphs.map(text => ({ type: "paragraph", text }));
 }
 
 export function parseDiaryEntryContent(content: string): ParsedDiaryEntry {
@@ -133,7 +132,7 @@ export function parseDiaryEntryContent(content: string): ParsedDiaryEntry {
   const parsed = parseJsonLike(trimmed);
 
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    const body = cleanMultilineText(trimmed, 3000) || "今天也留下了一点痕迹。";
+    const body = cleanMultilineText(trimmed, 3000);
     return {
       title: body.slice(0, 20) || "未命名日记",
       dateLabel: "",
@@ -162,7 +161,7 @@ export function parseDiaryEntryContent(content: string): ParsedDiaryEntry {
     mood: cleanText(record.mood, 60),
     weather: cleanText(record.weather, 60),
     tags: normalizeTags(record.tags ?? record.labels),
-    body: combinedBody || "今天也留下了一点痕迹。",
+    body: combinedBody,
     blocks,
   };
 }

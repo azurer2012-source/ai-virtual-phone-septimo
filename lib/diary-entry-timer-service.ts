@@ -6,11 +6,15 @@ import {
   createDiaryEntry,
   loadDiaryEntries,
   loadDiaryEntryTimerSettings,
-  saveDiaryEntryTimerSettings,
+  writeDiaryTimerState,
 } from "./diary-entry-storage";
+import { isDiaryGenerating } from "./diary-generating-tracker";
 import type { DiaryEntryTimerSettings } from "./diary-entry-types";
 
 const CHECK_INTERVAL_MS = 60_000;
+const RETRY_DELAY_MS = 30 * 60_000;
+const MAX_RETRIES = 2;
+const FAILURE_PAUSE_MS = 24 * 60 * 60_000;
 
 export const DIARY_ENTRIES_UPDATED_EVENT = "diary-entries-updated";
 export const DIARY_ENTRY_TIMER_SETTINGS_UPDATED_EVENT = "diary-entry-timer-settings-updated";
@@ -40,51 +44,44 @@ function resolveTimerTargets(settings: DiaryEntryTimerSettings, characters: Char
     .filter(Boolean) as Character[];
 }
 
-function getDueTargets(settings: DiaryEntryTimerSettings): Character[] {
-  if (!settings.enabled) return [];
-  const characters = loadCharacters();
-  const targets = resolveTimerTargets(settings, characters);
-  if (targets.length === 0) return [];
-
+function isDue(settings: DiaryEntryTimerSettings, id: string): boolean {
+  if (!settings.enabled || isDiaryGenerating(id)) return false;
+  if (settings.characterIds.length && !settings.characterIds.includes(id)) return false;
   const now = Date.now();
-  const intervalMs = Math.max(1, settings.intervalHours) * 60 * 60 * 1000;
-  return targets.filter(character => {
-    const last = settings.lastRunAtByCharacter[character.id];
-    const lastTime = last ? new Date(last).getTime() : 0;
-    return !lastTime || now - lastTime >= intervalMs;
-  });
+  if (settings.retries[id]?.nextAt > now) return false;
+  const last = Date.parse(settings.lastSuccessAtByCharacter[id]);
+  return !Number.isFinite(last) || now - last >= settings.intervalHours * 3_600_000;
 }
 
-function stampAttemptedCharacters(characterIds: string[], stamp: string): void {
-  if (characterIds.length === 0) return;
+function scheduleRetry(id: string): void {
   const latest = loadDiaryEntryTimerSettings();
-  saveDiaryEntryTimerSettings({
-    ...latest,
-    lastRunAtByCharacter: {
-      ...latest.lastRunAtByCharacter,
-      ...Object.fromEntries(characterIds.map(characterId => [characterId, stamp])),
-    },
-  });
+  const failures = (latest.retries[id]?.failures ?? 0) + 1;
+  latest.retries[id] = failures <= MAX_RETRIES
+    ? { failures, nextAt: Date.now() + RETRY_DELAY_MS }
+    : { failures: 0, nextAt: Date.now() + FAILURE_PAUSE_MS };
+  writeDiaryTimerState(latest);
 }
 
 export async function runDiaryEntryTimerCheck(): Promise<void> {
   if (typeof window === "undefined" || running) return;
 
-  const settings = loadDiaryEntryTimerSettings();
-  const dueTargets = getDueTargets(settings);
+  const settings = loadDiaryEntryTimerSettings(true);
+  if (!settings.enabled) return;
+  const dueTargets = resolveTimerTargets(settings, loadCharacters()).filter(c => isDue(settings, c.id));
   if (dueTargets.length === 0) return;
 
   running = true;
-  const attemptedIds = dueTargets.map(character => character.id);
-  const stamp = new Date().toISOString();
   let createdCount = 0;
   const createdNames: string[] = [];
   const failedNames: string[] = [];
 
   try {
     for (const character of dueTargets) {
+      // Another character's request may have taken minutes.
+      if (!isDue(loadDiaryEntryTimerSettings(), character.id)) continue;
       try {
         const draft = await generateDiaryEntryForCharacter(character.id, loadDiaryEntries(), "timer");
+        if (!isDue(loadDiaryEntryTimerSettings(), character.id)) continue;
         createDiaryEntry({
           characterId: character.id,
           characterName: character.name,
@@ -99,12 +96,12 @@ export async function runDiaryEntryTimerCheck(): Promise<void> {
         createdCount += 1;
         createdNames.push(character.name);
       } catch (error) {
+        if (!isDue(loadDiaryEntryTimerSettings(), character.id)) continue;
+        scheduleRetry(character.id);
         failedNames.push(character.name);
         console.warn("[DiaryEntryTimer] failed to generate diary entry:", character.name, error);
       }
     }
-
-    stampAttemptedCharacters(attemptedIds, stamp);
 
     if (createdCount > 0 || failedNames.length > 0) {
       dispatchEntriesUpdated(createdCount, failedNames.length);
