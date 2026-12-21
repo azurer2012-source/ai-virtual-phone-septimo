@@ -1,4 +1,5 @@
 import type { SplashMistConfig } from "./splash-config";
+import { createSplashBlurTexture } from "@/lib/splash-image-blur";
 
 const VERTEX_SHADER = `
 attribute vec2 a_pos;
@@ -118,41 +119,6 @@ void main() {
 }
 `;
 
-function createSoftBlurCanvas(image: HTMLImageElement, blurRadius: number): HTMLCanvasElement {
-  const maxDim = 960;
-  const scale = Math.min(1, maxDim / Math.max(image.naturalWidth, image.naturalHeight, 1));
-  const w = Math.max(1, Math.round(image.naturalWidth * scale));
-  const h = Math.max(1, Math.round(image.naturalHeight * scale));
-  const scaledBlur = Math.max(1, blurRadius * scale);
-
-  const canvas = document.createElement("canvas");
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return canvas;
-
-  ctx.save();
-  if (typeof Reflect.get(ctx, "filter") === "string") {
-    ctx.filter = `blur(${scaledBlur}px)`;
-    ctx.drawImage(image, 0, 0, w, h);
-  } else {
-    // 低版本 WebKit 兜底：降采样双线性柔焦
-    const small = document.createElement("canvas");
-    small.width = Math.max(16, Math.round(w / 10));
-    small.height = Math.max(16, Math.round(h / 10));
-    const sctx = small.getContext("2d");
-    if (sctx) {
-      sctx.drawImage(image, 0, 0, small.width, small.height);
-      ctx.imageSmoothingEnabled = true;
-      ctx.drawImage(small, 0, 0, w, h);
-    } else {
-      ctx.drawImage(image, 0, 0, w, h);
-    }
-  }
-  ctx.restore();
-  return canvas;
-}
-
 export function renderSplashMistGlass(
   canvas: HTMLCanvasElement,
   image: HTMLImageElement,
@@ -173,6 +139,8 @@ export function renderSplashMistGlass(
   let program: WebGLProgram | null = null;
   let buffer: WebGLBuffer | null = null;
   let disposed = false;
+  let crispTexture: WebGLTexture | null = null;
+  let softenedAtScale = -1;
 
   const cleanup = () => {
     if (disposed) return;
@@ -198,6 +166,20 @@ export function renderSplashMistGlass(
   const draw = () => {
     if (disposed || !program) return;
     const rect = canvas.getBoundingClientRect();
+    const coverScale = Math.max(rect.width / image.naturalWidth, rect.height / image.naturalHeight);
+    if (crispTexture && config.textureSofteningCssPx > 0 && coverScale > 0 && Math.abs(coverScale - softenedAtScale) > 0.00001) {
+      try {
+        const softened = createSplashBlurTexture(image, config.textureSofteningCssPx / coverScale);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, crispTexture);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, softened);
+        softenedAtScale = coverScale;
+      } catch {
+        canvas.style.opacity = "0";
+        cleanup();
+        return;
+      }
+    }
     const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
     const width = Math.max(1, Math.round(rect.width * dpr));
     const height = Math.max(1, Math.round(rect.height * dpr));
@@ -245,13 +227,14 @@ export function renderSplashMistGlass(
     gl.enableVertexAttribArray(posLoc);
     gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
 
-    const softCanvas = createSoftBlurCanvas(image, config.blurRadius);
+    const softCanvas = createSplashBlurTexture(image, config.blurRadius, 960);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
 
     [image, softCanvas].forEach((source, index) => {
       const tex = gl.createTexture();
       if (!tex) throw new Error("Texture alloc failed");
       textures.push(tex);
+      if (index === 0) crispTexture = tex;
       gl.activeTexture(gl.TEXTURE0 + index);
       gl.bindTexture(gl.TEXTURE_2D, tex);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
