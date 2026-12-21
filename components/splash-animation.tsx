@@ -33,7 +33,8 @@ export function SplashAnimation({
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
   useEffect(() => {
-    setPeriod(resolveSplashPeriod());
+    const initialPeriod = getComputedStyle(document.documentElement).getPropertyValue("--splash-initial-period").trim();
+    setPeriod(initialPeriod === "day" || initialPeriod === "night" ? initialPeriod : resolveSplashPeriod());
     void document.fonts?.load('400 18px "Cormorant Garamond"').catch(() => undefined);
   }, []);
 
@@ -96,7 +97,7 @@ export function SplashAnimation({
   }, [preset, period]);
 
   const stageVars = {
-    "--splash-bg": preset.fallbackBg,
+    "--splash-bg": period ? preset.fallbackBg : undefined,
     "--splash-title-color": preset.titleColor,
     "--splash-title-shadow": preset.titleShadow,
     "--splash-btn-bg": preset.buttonBg,

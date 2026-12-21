@@ -1,5 +1,8 @@
 export type SplashPeriod = "day" | "night";
 
+const DAY_START_HOUR = 7;
+const NIGHT_START_HOUR = 19;
+
 export interface SplashMistConfig {
   enabled: boolean;
   blurRadius: number;       // 光学柔焦半径 (px)
@@ -33,7 +36,7 @@ export function resolveSplashPeriod(now: Date = new Date()): SplashPeriod {
     if (override === "day" || override === "night") return override;
   }
   const hour = now.getHours();
-  return hour >= 7 && hour < 19 ? "day" : "night";
+  return hour >= DAY_START_HOUR && hour < NIGHT_START_HOUR ? "day" : "night";
 }
 
 export const SPLASH_TRANSITION = {
@@ -94,3 +97,17 @@ export const SPLASH_PRESETS: Record<SplashPeriod, SplashThemePreset> = {
     },
   },
 };
+
+// CSSOM changes leave the server-rendered DOM intact during hydration.
+export const SPLASH_INITIAL_STYLE = `:root{--splash-initial-bg:${SPLASH_PRESETS.night.fallbackBg};--splash-initial-period:night;}`;
+export const SPLASH_INITIAL_SCRIPT = `(() => {
+  try {
+    const override = new URLSearchParams(window.location.search).get("splash");
+    const hour = new Date().getHours();
+    const period = override === "day" || override === "night" ? override :
+      (hour >= ${DAY_START_HOUR} && hour < ${NIGHT_START_HOUR} ? "day" : "night");
+    const color = period === "day" ? ${JSON.stringify(SPLASH_PRESETS.day.fallbackBg)} : ${JSON.stringify(SPLASH_PRESETS.night.fallbackBg)};
+    const sheet = document.getElementById("splash-initial-background").sheet;
+    sheet.insertRule(":root{--splash-initial-bg:" + color + ";--splash-initial-period:" + period + ";}", sheet.cssRules.length);
+  } catch {}
+})();`;

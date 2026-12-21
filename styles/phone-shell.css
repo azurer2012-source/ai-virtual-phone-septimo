@@ -1162,7 +1162,7 @@
     align-items: flex-start;
     justify-content: flex-start;
     overflow: hidden;
-    background: var(--c-page-body-bg);
+    background: var(--splash-initial-bg, #1e2a36);
   }
 
   .splash-shell-wrap {
