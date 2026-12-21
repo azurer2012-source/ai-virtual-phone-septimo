@@ -1165,6 +1165,10 @@
     background: var(--splash-initial-bg, #1e2a36);
   }
 
+  .splash-layer {
+    background: var(--splash-initial-bg, #1e2a36);
+  }
+
   .splash-shell-wrap {
     width: var(--phone-screen-width);
     transform-origin: top left;

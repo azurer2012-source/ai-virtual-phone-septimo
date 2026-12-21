@@ -60,7 +60,7 @@ a {
   width: min(1120px, 92vw);
   margin: 0 auto;
   padding: 24px 0 40px;
-  background: var(--splash-initial-bg, #1e2a36);
+  background: var(--c-input);
 }
 
 .splash-layer {
@@ -68,7 +68,7 @@ a {
   inset: 0;
   z-index: 9999;
   overflow: hidden;
-  background: var(--splash-initial-bg, #1e2a36);
+  background: var(--c-input);
   transition-property: opacity;
   transition-timing-function: ease;
 }
