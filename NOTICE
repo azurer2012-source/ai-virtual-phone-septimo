@@ -1,5 +1,8 @@
 AI Virtual Phone
 
+Splash image blur uses StackBlur Canvas 2.7.0 by Mario Klingemann, MIT licensed.
+Source and license are retained in lib/vendor/stackblur-canvas.*.
+
 This project is independently implemented and licensed under the GNU Affero
 General Public License v3.0 only (AGPL-3.0-only).
 

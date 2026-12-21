@@ -5,6 +5,7 @@ const NIGHT_START_HOUR = 19;
 
 export interface SplashMistConfig {
   enabled: boolean;
+  textureSofteningCssPx: number; // 原底图纹理柔化，按屏幕 CSS 像素计算
   blurRadius: number;       // 光学柔焦半径 (px)
   topStrength: number;      // 顶部雾气强度 (0~1)
   bottomStrength: number;   // 底部保底雾度 (0~1)
@@ -62,7 +63,8 @@ export const SPLASH_PRESETS: Record<SplashPeriod, SplashThemePreset> = {
     buttonIconColor: "rgba(44, 48, 53, 0.82)",
     mist: {
       enabled: true,
-      blurRadius: 12,
+      textureSofteningCssPx: 0.4,
+      blurRadius: 8,
       topStrength: 0.66,
       bottomStrength: 0.31,
       transitionRange: 0.66,
@@ -85,7 +87,8 @@ export const SPLASH_PRESETS: Record<SplashPeriod, SplashThemePreset> = {
     buttonIconColor: "rgba(244, 243, 239, 0.86)",
     mist: {
       enabled: true,
-      blurRadius: 12,
+      textureSofteningCssPx: 0.1,
+      blurRadius: 8,
       topStrength: 0.66,
       bottomStrength: 0.34,
       transitionRange: 0.78,
