@@ -487,6 +487,25 @@ async function callLLM(
     }
 }
 
+function npcCommentBlock(text: string): string {
+    const start = text.indexOf("[NPC评论]");
+    if (start < 0) return "";
+    const body = text.slice(start + "[NPC评论]".length);
+    const end = body.indexOf("[/NPC评论]");
+    if (end >= 0) return body.slice(0, end);
+
+    // Missing closing tag: only recover consecutive comment lines. Keep inline [回复 昵称].
+    const lines: string[] = [];
+    for (const raw of body.split("\n")) {
+        const boundary = raw.search(/\[\/?(?:NPC|朋友圈|评论|消息|私信|群消息)|<\/?[a-zA-Z]|```/);
+        const line = (boundary < 0 ? raw : raw.slice(0, boundary)).trim();
+        if (line && !/^[^[：:]+[：:]\s*\S/.test(line)) break;
+        if (line) lines.push(line);
+        if (boundary >= 0) break;
+    }
+    return lines.join("\n");
+}
+
 /** Single LLM call to generate both NPC comments and NPC likes for a character's post. */
 async function generateNPCReactionsViaLLM(
     post: MomentPost,
@@ -567,8 +586,7 @@ async function generateNPCReactionsViaLLM(
     }
 
     // Parse NPC comments (supports "昵称: 内容" and "昵称 回复 被回复者: 内容")
-    const commentMatch = responseText.match(/\[NPC评论\]\s*([\s\S]*?)\s*\[\/NPC评论\]/);
-    const commentBlock = commentMatch ? commentMatch[1] : "";
+    const commentBlock = npcCommentBlock(responseText);
 
     const npcCommentsCreated: MomentComment[] = [];
 

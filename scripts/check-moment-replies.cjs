@@ -136,5 +136,31 @@ async function run(sources, dexie) {
     await Promise.all([a.fire(task("A","B")),b.fire(task("B","C"))]);
     const ids=(await replies()).map(c=>c.replyToCommentId).sort();
     assert(calls===before+2 && ids.join(",")==="A,B,C","overlapping batches");
+    const block="[NPC评论]\n甲：第一条\n乙: 第二条\n丙：【示例】第三条\n乙 回复 甲：第四条\n甲 回复 乙：第五条";
+    const cases=[
+        ["closed",block+"[/NPC评论]\n备注：忽略",5],
+        ["open",block,5],
+        ["boundary",block+"\n[消息]其他人：忽略[/消息]",5],
+        ["cut-tag",block+"[/NPC评",5],
+        ["inline",block.replace("乙 回复 甲：","乙：[回复 甲]"),5],
+        ["partial",block+"\n丁：\n[/NPC评",5],
+        ["empty","[NPC评论]\n",0],
+        ["absent","甲：不是评论",0],
+    ];
+    for(const [id] of cases) await db.posts.put({...post,id,authorType:"character",authorId:"char",likes:[]});
+    const reactions=page(window);
+    await reactions.storage.hydrateMomentsStorage();
+    for(const [id,text,count] of cases){
+        answer="[NPC点赞]甲,乙,丙[/NPC点赞]\n"+text;
+        await reactions.fire({...task(),type:"npc_reaction",postId:id});
+        const rows=await db.comments.where("postId").equals(id).sortBy("createdAt");
+        assert((await db.posts.get(id)).likes.length===3 && rows.length===count,id+" reaction counts");
+        const queued=reactions.storage.loadPendingReactions().filter(t=>t.postId===id);
+        assert(queued.length===(count?1:0),id+" batch");
+        if(count){
+            assert(rows[3].replyToCommentId===rows[0].id && rows[4].replyToCommentId===rows[3].id,id+" threads");
+            assert(rows[4].content==="第五条",id+" trailing text");
+        }
+    }
     frame.remove();
 }
