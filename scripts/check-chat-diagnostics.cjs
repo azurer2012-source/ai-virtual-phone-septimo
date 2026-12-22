@@ -423,6 +423,7 @@ window.onerror = message => finish("FAIL " + message);
     saveObRetryTask({...retryTask,state:"unknown"});
     saveObRetryTask({...retryTask,state:"complete"});
     check((await loadObRetryTasks())[0]?.state==="complete","OB retry did not update in place");
+    ${require("./check-moment-replies.cjs")(ts, root)}
     sessionStorage.setItem("check-after-reload", "yes");
     location.reload();
 })().catch(error => finish("FAIL " + error.message));
@@ -473,7 +474,7 @@ async function checkBrowser() {
             await pause();
         }
         assert.equal(status, "PASS", status || "Browser check did not complete");
-        console.log("PASS · round linkage, parallel tools, cache, costs, image attempts, retries, refresh, privacy");
+        console.log("PASS · NPC reply concurrency and replay, round linkage, parallel tools, cache, costs, image attempts, retries, refresh, privacy");
     } finally {
         ws.close();
     }

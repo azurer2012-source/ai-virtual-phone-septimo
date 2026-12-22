@@ -13,6 +13,8 @@ import type { Character } from "./character-types";
 import {
     addMomentPost,
     addMomentComment,
+    loadAutoReplyContext,
+    saveAutoReplies,
     findRecentDuplicateMomentPost,
     toggleMomentLike,
     loadMomentPosts,
@@ -45,7 +47,7 @@ import { maybeRunSummarization } from "./memory-summarizer";
 import { assemblePromptPayload, type LLMMessage, type AssemblerInput } from "./llm-prompt-assembler";
 import type { RegexConfig } from "./settings-types";
 import { prepareShortTermContext } from "./short-term-assembler";
-import { parseActionTags, dispatchActions } from "./action-parser";
+import { parseActionTags, dispatchActions, contentMatchesActionKeyword, type ActionTag } from "./action-parser";
 import { buildCalendarScheduleMarker } from "./calendar-storage";
 import { getWeekStartIso } from "./calendar-utils";
 import { getCustomStickerNames, getCustomStickerExample } from "./custom-sticker-storage";
@@ -947,30 +949,26 @@ async function generateTargetedNPCReply(
 
 // ── Character Reply Logic ──
 
-const MAX_CHARACTER_REPLIES_PER_POST = 5;
+// Serialize overlapping batches; a waiting batch may still contain new targets.
+const replyQueues = new Map<string, Promise<boolean>>();
 
-/**
- * Core function: generate a character reply to new comments on a post.
- * Called when the character's post or comment receives a new comment from user/NPC.
- */
-async function triggerCharacterReply(
-    post: MomentPost,
-    characterId: string,
-    newComments: MomentComment[],
-): Promise<boolean> {
-    const visibleNewComments = getVisibleMomentCommentsForCharacter(post, characterId, newComments);
-    if (visibleNewComments.length === 0) return false;
-
-    // Check reply cap
-    const existingComments = loadMomentComments(post.id);
-    const visibleExistingComments = getVisibleMomentCommentsForCharacter(post, characterId, existingComments);
-    const charReplyCount = existingComments.filter(
-        c => c.authorType === "character" && c.authorId === characterId && c.replyToCommentId
-    ).length;
-    if (charReplyCount >= MAX_CHARACTER_REPLIES_PER_POST) {
-        return false;
+async function triggerCharacterReply(postId: string, characterId: string, ids: string[]): Promise<boolean> {
+    const key = "float-reply-" + JSON.stringify([postId, characterId]);
+    const run = () => replyToBatch(postId, characterId, ids);
+    if (typeof navigator !== "undefined" && navigator.locks) {
+        return navigator.locks.request(key, run);
     }
+    const prior = replyQueues.get(key);
+    const pending = prior ? prior.then(run, run) : run();
+    replyQueues.set(key, pending);
+    try { return await pending; }
+    finally { if (replyQueues.get(key) === pending) replyQueues.delete(key); }
+}
 
+async function replyToBatch(postId: string, characterId: string, ids: string[]): Promise<boolean> {
+    const context = await loadAutoReplyContext(postId, characterId, ids);
+    if (!context) return false;
+    const { post, visible, targets } = context;
     const resolved = await resolveAssemblerInput(characterId, "reply");
     if (!resolved) return false;
 
@@ -981,7 +979,8 @@ async function triggerCharacterReply(
     const llmMessages = assemblePromptPayload(input);
 
     llmMessages.push(await buildMomentSnapshotMessage(post, characterId, apiConfig, "moments_reply_data", {
-        triggeringCommentIds: visibleNewComments.map(c => c.id),
+        triggeringCommentIds: targets.map(c => c.id),
+        comments: visible,
     }));
 
     const responseText = await callLLM(
@@ -995,89 +994,45 @@ async function triggerCharacterReply(
     );
     if (!responseText) return false;
 
-    // Extract cross-engine actions before reply-specific parsing
-    const { cleanText: replyText, actions } = parseActionTags(responseText);
-    if (actions.length > 0) {
-        dispatchActions(actions, { characterId, sourceEngine: "moments" })
+    const { cleanText, actions } = parseActionTags(responseText);
+    const local = (action: ActionTag) => action.type === "回复" && (!action.actor || action.actor === character.name);
+    const other = actions.filter(action => !local(action));
+    if (other.length) {
+        dispatchActions(other, { characterId, sourceEngine: "moments" })
             .catch(err => console.warn("[Moments] Action dispatch failed:", err));
     }
+    if (cleanText.includes("[不回复]")) return false;
 
-    // Parse response
-    if (replyText.includes("[不回复]")) {
-        return false;
+    // Never pass an unmatched local reply to the global recent-comment search.
+    const replies = actions.filter(local);
+    for (const match of cleanText.matchAll(/\[回复\s+(.+?)\]\s*([\s\S]+?)(?=\[\/回复|\[回复|$)/g)) {
+        replies.push({ type: "回复", target: match[1].trim().replace(/^"|"$/g, ""), content: match[2] });
     }
-
-    // Match [回复 "原文"] 内容 or [回复 昵称] 内容
-    const replyPattern = /\[回复\s+(.+?)\]\s*(.+?)(?=\[\/回复|\[回复|$)/g;
-    let match: RegExpExecArray | null;
-    let repliedAny = false;
-    let repliedToUser = false;
-
-    while ((match = replyPattern.exec(replyText)) !== null) {
-        const replyToName = match[1].trim();
-        const content = match[2].replace(/\[\/回复[）)\]]*\]?/g, "").trim();
-        if (!content) continue;
-
-        // Resolve replyTo fields
-        let replyToAuthorType: "user" | "character" | "npc" = "npc";
-        let replyToAuthorId = replyToName;
-        let replyToCommentId: string | undefined;
-
-        const userName = getUserName(characterId);
-        const chars = loadCharacters();
-
-        if (normalizeIdentityName(replyToName) === normalizeIdentityName(userName)) {
-            replyToAuthorType = "user";
-            replyToAuthorId = "user";
-        } else {
-            const replyChar = chars.find(c => c.name === replyToName);
-            if (replyChar) {
-                if (!isMomentRealCharacterAllowedForViewer(characterId, replyChar.id)) {
-                    console.warn(`[Moments] Skipping character reply to cross-world character: "${replyToName}"`);
-                    continue;
-                }
-                replyToAuthorType = "character";
-                replyToAuthorId = replyChar.id;
-            }
+    const drafts: { target: MomentComment; content: string }[] = [];
+    const user = getUserName(characterId);
+    const chars = loadCharacters();
+    for (const reply of replies) {
+        const key = reply.target?.trim();
+        const content = reply.content.trim();
+        if (!key || !content) continue;
+        const matches = visible.filter(c => contentMatchesActionKeyword(c.content, key));
+        if (!matches.length) {
+            const named = visible.filter(c => c.authorType === "user"
+                ? normalizeIdentityName(user) === normalizeIdentityName(key)
+                : c.authorType === "npc" ? c.authorName === key
+                : chars.some(ch => ch.id === c.authorId && ch.name === key));
+            if (named.some(c => c.authorType === "npc")) {
+                matches.push(...named.filter(c => ids.includes(c.id)));
+            } else if (named.length) matches.push(named[named.length - 1]);
         }
-
-        // Find the latest comment by this person to get replyToCommentId
-        const latestByTarget = [...visibleExistingComments, ...visibleNewComments]
-            .reverse()
-            .find(c => {
-                const cName = c.authorType === "user"
-                    ? userName
-                    : c.authorType === "npc"
-                        ? c.authorName!
-                        : (chars.find(ch => ch.id === c.authorId)?.name ?? "");
-                return cName === replyToName;
-            });
-        if (latestByTarget) {
-            if (replyToAuthorType === "user" && latestByTarget.authorType !== "user") {
-                console.warn(`[Moments] Skipping character reply to fake user target: "${replyToName}"`);
-                continue;
-            }
-            replyToCommentId = latestByTarget.id;
-        } else if (replyToAuthorType === "user") {
-            console.warn(`[Moments] Skipping character reply to user without existing target: "${replyToName}"`);
-            continue;
-        }
-
-        addMomentComment({
-            postId: post.id,
-            authorType: "character",
-            authorId: characterId,
-            content,
-            replyToCommentId,
-            replyToAuthorId,
-            replyToAuthorType,
-            replyToAuthorName: replyToName,
-        });
-        repliedAny = true;
-        if (replyToAuthorType === "user") repliedToUser = true;
+        if (matches.length !== 1) continue;
+        const target = matches[0];
+        if (target.authorType === "npc" && !targets.some(c => c.id === target.id)) continue;
+        drafts.push({ target, content });
     }
-
-    if (repliedAny) {
+    if (!drafts.length) return false;
+    const saved = await saveAutoReplies(postId, characterId, ids, drafts);
+    if (saved.length) {
         dispatchMomentsUpdated();
 
         // Increment event counter for auto-summarization
@@ -1085,7 +1040,7 @@ async function triggerCharacterReply(
         maybeRunSummarization(characterId, character.name)
             .catch(err => console.warn("[Moments] Summarization check failed:", err));
     }
-    return repliedToUser;
+    return saved.some(c => c.replyToAuthorType === "user");
 }
 
 /**
@@ -1294,6 +1249,7 @@ function buildMomentUiSnapshot(
     post: MomentPost,
     characterId?: string,
     options?: {
+        comments?: MomentComment[];
         triggeringCommentIds?: string[];
         snapshotTitle?: string;
     },
@@ -1303,7 +1259,7 @@ function buildMomentUiSnapshot(
     const authorName = post.authorType === "user"
         ? userName
         : (chars.find(c => c.id === post.authorId)?.name ?? "某人");
-    const allComments = loadMomentComments(post.id);
+    const allComments = options?.comments ?? loadMomentComments(post.id);
     const comments = characterId
         ? getVisibleMomentCommentsForCharacter(post, characterId, allComments)
         : allComments;
@@ -1383,6 +1339,7 @@ async function buildMomentSnapshotMessage(
     apiConfig: ApiConfig | null,
     marker: string,
     options?: {
+        comments?: MomentComment[];
         triggeringCommentIds?: string[];
         snapshotTitle?: string;
         prefixLines?: string[];
@@ -1483,14 +1440,9 @@ async function executeReactionTask(task: PendingReaction) {
             break;
         }
         case "character_reply": {
-            const allComments = loadMomentComments(post.id);
-            const triggeringComments = task.triggeringCommentIds
-                ? allComments.filter(c => task.triggeringCommentIds!.includes(c.id))
-                : [];
-            const visibleTriggeringComments = getVisibleMomentCommentsForCharacter(post, task.characterId, triggeringComments);
-            if (visibleTriggeringComments.length === 0) return;
             const replyChar = chars.find(c => c.id === task.characterId);
-            const didReply = await triggerCharacterReply(post, task.characterId, visibleTriggeringComments);
+            if (!replyChar || !task.triggeringCommentIds?.length) return;
+            const didReply = await triggerCharacterReply(post.id, task.characterId, task.triggeringCommentIds);
             if (didReply) sendBrowserNotification("朋友圈", { body: `${replyChar?.name || "角色"} 回复了你的评论` });
             break;
         }

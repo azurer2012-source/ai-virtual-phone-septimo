@@ -466,7 +466,7 @@ function findPostByContent(keyword: string, viewerCharacterId: string): MomentPo
     return null;
 }
 
-function contentMatchesActionKeyword(content: string, keyword: string): boolean {
+export function contentMatchesActionKeyword(content: string, keyword: string): boolean {
     return content.includes(keyword) || normalizeActionQuotes(content).includes(normalizeActionQuotes(keyword));
 }
 

@@ -161,6 +161,56 @@ export function loadMomentComments(postId: string): MomentComment[] {
         .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 }
 
+// Automatic replies use the committed thread, not a tab's possibly stale cache.
+const MAX_CHARACTER_REPLIES_PER_POST = 5;
+
+async function replyContext(postId: string, characterId: string, ids: string[]) {
+    const post = await momentsDb.posts.get(postId);
+    if (!post) return;
+    const comments = await momentsDb.comments.where("postId").equals(postId).sortBy("createdAt");
+    const replies = comments.filter(c => c.authorType === "character" && c.authorId === characterId && c.replyToCommentId);
+    const remaining = MAX_CHARACTER_REPLIES_PER_POST - replies.length;
+    if (remaining <= 0) return;
+    const answered = new Set(replies.map(c => c.replyToCommentId));
+    const visible = getVisibleMomentCommentsForCharacter(post, characterId, comments);
+    const targets = visible.filter(c => ids.includes(c.id) &&
+        (c.authorType === "user" || (c.authorType === "npc" && !answered.has(c.id))));
+    if (targets.length) return { post, visible, targets, remaining };
+}
+
+export function loadAutoReplyContext(postId: string, characterId: string, ids: string[]) {
+    return momentsDb.transaction("r", momentsDb.posts, momentsDb.comments, () => replyContext(postId, characterId, ids));
+}
+
+export async function saveAutoReplies(postId: string, characterId: string, ids: string[],
+    drafts: { target: MomentComment; content: string }[]) {
+    const saved = await momentsDb.transaction("rw", momentsDb.posts, momentsDb.comments, async () => {
+        const context = await replyContext(postId, characterId, ids);
+        const rows: MomentComment[] = [];
+        if (!context) return rows;
+        const seen = new Set<string>();
+        for (const draft of drafts) {
+            if (rows.length >= context.remaining) break;
+            const target = context.visible.find(c => c.id === draft.target.id);
+            if (!target || target.authorType !== draft.target.authorType || target.authorId !== draft.target.authorId) continue;
+            if (target.authorType === "npc") {
+                if (seen.has(target.id) || !context.targets.some(c => c.id === target.id)) continue;
+                seen.add(target.id);
+            }
+            rows.push({
+                id: generateId("mc"), createdAt: new Date().toISOString(), postId,
+                authorType: "character", authorId: characterId, content: draft.content,
+                replyToCommentId: target.id, replyToAuthorType: target.authorType,
+                replyToAuthorId: target.authorId, replyToAuthorName: target.authorName,
+            });
+        }
+        if (rows.length) await momentsDb.comments.bulkAdd(rows);
+        return rows;
+    });
+    if (saved.length) _commentsCache = [...loadAllMomentComments(), ...saved];
+    return saved;
+}
+
 export function addMomentComment(comment: Omit<MomentComment, "id" | "createdAt"> & { createdAt?: string }): MomentComment {
     const newComment: MomentComment = {
         ...comment,
