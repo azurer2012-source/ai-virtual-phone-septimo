@@ -7,7 +7,8 @@
 import { saveMomentPostTask, type MomentPostTask } from "./chat-diagnostic-trace";
 import { ChatEngineError } from "./chat-reply-error";
 import { loadCharacters } from "./character-storage";
-import { loadChatContacts } from "./chat-storage";
+import { isKvHydrated } from "./kv-db";
+import { isChatStorageHydrated, loadChatContacts } from "./chat-storage";
 import type { Character } from "./character-types";
 import {
     addMomentPost,
@@ -91,17 +92,30 @@ export function stopMomentsService() {
 
 // ── Scheduling ──
 
-/** On cold start, stagger overdue posts so they don't all fire at once. */
+function scheduledCharacters(): Set<string> {
+    if (!isChatStorageHydrated() || !isKvHydrated()) return new Set();
+    try {
+        const cards = new Set(loadCharacters().map(c => c.id));
+        const disabled = new Set(loadMomentsConfig(true).autoPostDisabledCharacterIds);
+        // Do not replace unreadable schedules with an empty list.
+        loadAIMomentSchedule(true);
+        return new Set(loadChatContacts().map(c => c.characterId)
+            .filter(id => !!id && cards.has(id) && !disabled.has(id)));
+    } catch {
+        // A transient read failure must not change schedules or the contact list.
+        return new Set();
+    }
+}
+
+/** On cold start, stagger only eligible posts. */
 function staggerOverduePosts() {
-    const contacts = loadChatContacts();
-    if (contacts.length === 0) return;
-
+    const eligible = scheduledCharacters();
+    if (!eligible.size) return;
     const now = Date.now();
+    for (const id of eligible) getOrCreateSchedule(id);
+    // getOrCreateSchedule persists new entries. Read back before saving staggered times.
     const allSchedules = loadAIMomentSchedule();
-    // Ensure all contacts have a schedule
-    for (const c of contacts) getOrCreateSchedule(c.characterId);
-
-    const overdue = allSchedules.filter(s => s.nextPostAfter <= now);
+    const overdue = allSchedules.filter(s => eligible.has(s.characterId) && s.nextPostAfter <= now);
     if (overdue.length > 1) {
         for (let i = 0; i < overdue.length; i++) {
             overdue[i].nextPostAfter = now + (3 + i * 8 + Math.random() * 10) * 60 * 1000;
@@ -114,15 +128,11 @@ function staggerOverduePosts() {
 function pollScheduledPosts() {
     if (isGenerating) return;
     const now = Date.now();
-    const contacts = loadChatContacts();
-    // 用户关掉自动发帖的角色：跳过调度（评论/点赞/手动立即发帖不受此开关影响）
-    const disabledIds = new Set(loadMomentsConfig().autoPostDisabledCharacterIds);
-    for (const contact of contacts) {
-        if (disabledIds.has(contact.characterId)) continue;
-        const schedule = getOrCreateSchedule(contact.characterId);
+    for (const id of scheduledCharacters()) {
+        const schedule = getOrCreateSchedule(id);
         if (schedule.nextPostAfter <= now) {
             isGenerating = true;
-            triggerAIPost(contact.characterId)
+            triggerAIPost(id)
                 .catch(err => console.error("[Moments] AI post error:", err))
                 .finally(() => { isGenerating = false; });
             return; // one at a time
@@ -295,9 +305,9 @@ async function triggerAIPost(characterId: string, trigger: MomentPostTask["trigg
         at: Date.now(), characterId, trigger, state: "preparation_failed",
     };
     isGenerating = true;
-    // Always update schedule first to prevent retry storms on failure
-    updateScheduleAfterPost(characterId);
     try {
+        // A missing manual target still gets a diagnostic, never a new schedule.
+        if (trigger === "scheduled" || scheduledCharacters().has(characterId)) updateScheduleAfterPost(characterId);
         const resolved = await resolveAssemblerInput(characterId, "post");
         if (!resolved) { task.preparationReason = "missing_character"; return; }
 

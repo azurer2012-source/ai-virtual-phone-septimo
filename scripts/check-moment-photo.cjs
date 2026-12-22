@@ -97,7 +97,7 @@ async function checkPostTasks() {
     const noop=()=>{};
     class ChatEngineError extends Error { details={httpStatus:429}; }
     const mocks={
-        ChatEngineError, console:{warn:noop}, updateScheduleAfterPost:noop,
+        ChatEngineError, console:{warn:noop}, updateScheduleAfterPost:noop, scheduledCharacters:()=>new Set(),
         resolveAssemblerInput:async()=>scenario==="missing_character"?null:({input:{},apiConfig:scenario==="missing_api"?null:{},character:{name:"private-name"}}),
         assemblePromptPayload:()=>[], parseActionTags, parseMomentPostResponse, dispatchActions:async actions=>dispatched.push(...actions),
         sendLLMRequest:async(...args)=>{
@@ -133,6 +133,46 @@ async function checkPostTasks() {
     assert.deepEqual(dispatched.map(a=>a.type),["消息"]);
     assert.deepEqual(tasks.slice(6).map(t=>t.preparationReason),["missing_character","missing_api"]);
     assert.doesNotMatch(JSON.stringify(tasks),/private-|hidden-key/);
+    const kv = new Map();
+    imports["./kv-db"]={registerKvMigration:noop,kvGet:k=>kv.get(k),kvSet:(k,v)=>kv.set(k,v)};
+    const schedules=load("moments-storage");
+    const due=characterId=>({characterId,nextPostAfter:1,lastPostTime:0});
+    const get=id=>schedules.loadAIMomentSchedule().find(s=>s.characterId===id);
+    const cards=new Set(["off","former","a","b","new"]);
+    let ready=false,broken=false;
+    schedules.saveMomentsConfig({autoPostDisabledCharacterIds:["off"]});
+    schedules.saveAIMomentSchedule(["missing","off","former","a","b"].map(due));
+    const env={...mocks,...schedules,isKvHydrated:()=>ready,isChatStorageHydrated:()=>ready,
+        loadCharacters:()=>[...cards].map(id=>({id})),
+        loadChatContacts:()=>{if(broken)throw Error("read");return ["missing","off","a","b","new"].map(characterId=>({characterId}))},
+        resolveAssemblerInput:async id=>cards.has(id)?{input:{},apiConfig:null,character:{name:id}}:null};
+    const code=ts.transpileModule("let isGenerating=false;\n"+["scheduledCharacters","staggerOverduePosts","pollScheduledPosts","triggerAIPost"].map(extract).join("\n"),
+        {compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
+    const api=new Function(...Object.keys(env),code+";return {staggerOverduePosts,pollScheduledPosts,triggerAIPost}")(...Object.values(env));
+    const poll=async()=>{api.pollScheduledPosts();await new Promise(resolve=>setTimeout(resolve,0))};
+    api.staggerOverduePosts();
+    ready=true;broken=true;await poll();broken=false;
+    const configKey="ai_phone_moments_config_v1", prior=kv.get(configKey);
+    kv.set(configKey,"{");await poll();kv.set(configKey,prior);
+    assert.ok(!get("new"));
+    api.staggerOverduePosts(); api.staggerOverduePosts();
+    assert.equal(schedules.loadAIMomentSchedule().length,6);
+    for(const id of ["missing","off","former"])assert.deepEqual(get(id),due(id));
+    for(const id of ["a","b","new"])assert.ok(get(id).nextPostAfter>Date.now());
+    schedules.saveAIMomentSchedule(schedules.loadAIMomentSchedule().map(s=>s.characterId==="a"?due("a"):s));
+    tasks.length=0;
+    cards.delete("a");await poll();await poll();
+    assert.equal(tasks.length,0);
+    assert.deepEqual(get("a"),due("a"));
+    cards.add("a");await poll();await poll();
+    assert.deepEqual(tasks.map(t=>[t.characterId,t.preparationReason]),[["a","missing_api"]]);
+    assert.ok(get("a").nextPostAfter>Date.now());
+    await api.triggerAIPost("missing","immediate");
+    assert.equal(tasks.at(-1).preparationReason,"missing_character");
+    assert.deepEqual(get("missing"),due("missing"));
+    assert.equal(calls,6);
+    console.log("PASS schedule eligibility, stagger, restart, recovery, manual and missing API");
+
 }
 (async()=>{
     await checkPostTasks();

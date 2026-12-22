@@ -274,12 +274,15 @@ export function getVisibleComments(postId: string, viewerCharId: string): Moment
 
 // ── AI Schedule ──
 
-export function loadAIMomentSchedule(): AIMomentSchedule[] {
+export function loadAIMomentSchedule(strict = false): AIMomentSchedule[] {
     if (!isBrowser()) return [];
     try {
         const raw = kvGet(AI_SCHEDULE_KEY);
-        return raw ? JSON.parse(raw) : [];
-    } catch {
+        const rows = raw ? JSON.parse(raw) : [];
+        if (strict && (!Array.isArray(rows) || rows.some(row => !row?.characterId))) throw new Error("Invalid schedule");
+        return rows;
+    } catch (error) {
+        if (strict) throw error;
         return [];
     }
 }
@@ -384,15 +387,21 @@ export const DEFAULT_MOMENTS_CONFIG: MomentsInteractionConfig = {
     autoPostDisabledCharacterIds: [],
 };
 
-export function loadMomentsConfig(): MomentsInteractionConfig {
+export function loadMomentsConfig(strict = false): MomentsInteractionConfig {
     if (typeof window === "undefined") return DEFAULT_MOMENTS_CONFIG;
     try {
         const raw = kvGet(MOMENTS_CONFIG_KEY);
         if (!raw) return DEFAULT_MOMENTS_CONFIG;
         const merged = { ...DEFAULT_MOMENTS_CONFIG, ...JSON.parse(raw) };
-        if (!Array.isArray(merged.autoPostDisabledCharacterIds)) merged.autoPostDisabledCharacterIds = [];
+        if (!Array.isArray(merged.autoPostDisabledCharacterIds)) {
+            if (strict) throw new Error("Invalid posting preferences");
+            merged.autoPostDisabledCharacterIds = [];
+        }
         return merged;
-    } catch { return DEFAULT_MOMENTS_CONFIG; }
+    } catch (error) {
+        if (strict) throw error;
+        return DEFAULT_MOMENTS_CONFIG;
+    }
 }
 
 export function saveMomentsConfig(config: MomentsInteractionConfig): void {
