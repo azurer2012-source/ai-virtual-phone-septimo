@@ -1952,6 +1952,7 @@ button.xhs-secondary-btn:hover {
 
 /* Publish Modal — editorial refinement */
 .xhs-publish-sheet {
+  container-type: inline-size;
   width: min(720px, 95vw);
   max-height: min(80dvh, 640px);
   background: #ffffff;
@@ -2217,6 +2218,7 @@ button.xhs-secondary-btn:hover {
 }
 
 .xhs-publish-tag-input input {
+  min-width: 0;
   border: 0;
   outline: none;
   font: inherit;
@@ -2287,11 +2289,14 @@ button.xhs-secondary-btn:hover {
 /* Image Mode Selector — twin pill chips */
 .xhs-placeholder-actions {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
   gap: 8px;
   margin-top: 14px;
 }
 
 .xhs-placeholder-actions button {
+  flex-shrink: 0;
   background: #ff2442;
   color: #ffffff;
   border: 0;
@@ -2354,9 +2359,10 @@ button.xhs-secondary-btn:hover {
   text-shadow: none;
 }
 
-@media (max-width: 768px) {
+/* PC 上的虚拟手机可能远窄于浏览器视口。 */
+@container (max-width: 640px) {
   .xhs-publish-content {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .xhs-publish-left {
     border-right: none;
