@@ -82,7 +82,7 @@ export const SPLASH_PRESETS: Record<SplashPeriod, SplashThemePreset> = {
     objectPositionY: 50,
     warmGlowOpacity: 0,
     titleColor: "rgba(244, 243, 239, 0.85)",
-    titleShadow: "0 3px 14px rgba(244, 243, 239, 0.53)",
+    titleShadow: "0 4px 6px rgba(244, 243, 239, 0.53)",
     buttonBg: "rgba(255, 255, 255, 0.16)",
     buttonIconColor: "rgba(244, 243, 239, 0.86)",
     mist: {
