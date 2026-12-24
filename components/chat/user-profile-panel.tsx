@@ -633,7 +633,6 @@ function FollowUpSettingsEditor({ onBack }: { onBack: () => void }) {
     return (
         <PageShell title="追发设置" onBack={onBack} className="absolute inset-0 z-[100]">
             <div className="page-menu profile-settings-menu">
-                <ProactiveApiSetting kind="followup" />
                 <p className="menu-group-desc mx-2">
                     延迟计算：焦虑值={config.anxietyThreshold} → {config.anxietyMaxDelay}秒，焦虑值=100 → {config.anxietyMinDelay}秒，中间线性插值。焦虑值&lt;{config.anxietyThreshold}时不追发。
                 </p>
@@ -689,6 +688,8 @@ function FollowUpSettingsEditor({ onBack }: { onBack: () => void }) {
                         onChange={v => updateConfig({ anxietyMaxDelay: v })}
                     />
                 </div>
+
+                <ProactiveApiSetting kind="followup" />
 
                 {/* Reset button */}
                 <div className="menu-group">
