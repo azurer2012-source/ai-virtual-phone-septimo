@@ -78,7 +78,10 @@ function layoutDayEvents(items: CalendarScheduleItem[]): PositionedEvent[] {
   return results;
 }
 
+const sourceLabels = { routine: "固定作息", generated: "个人计划", manual: "手动安排", appointment: "约定" };
+
 export function CalendarDetailPage({
+  ownerName,
   initialDate,
   todayIso,
   itemsByDate,
@@ -91,6 +94,7 @@ export function CalendarDetailPage({
   onSelectedChange,
   onEditItem,
 }: {
+  ownerName: string;
   initialDate: string;
   todayIso: string;
   itemsByDate: Map<string, CalendarScheduleItem[]>;
@@ -108,6 +112,7 @@ export function CalendarDetailPage({
   onEditItem: (item: CalendarScheduleItem) => void;
 }) {
   const [center, setCenter] = useState(initialDate);
+  const single = daysPerPage === 1;
   const [selectedIso, setSelectedIso] = useState(initialDate);
   const selectedRef = useRef(initialDate);
 
@@ -137,6 +142,7 @@ export function CalendarDetailPage({
 
   // ── 选中高亮（黑/红圆 + 双日灰胶囊），命令式定位 ──
   const paintSelection = (animate: boolean, prevIso?: string) => {
+    if (single) return;
     const strip = stripRef.current;
     if (!strip) return;
     strip.querySelectorAll<HTMLElement>(".calendar-strip-bubble").forEach(b => { b.style.display = "none"; });
@@ -180,6 +186,7 @@ export function CalendarDetailPage({
   };
 
   const updateRangePill = (fIdx: number) => {
+    if (single) return;
     const strip = stripRef.current;
     if (!strip) return;
     strip.querySelectorAll<HTMLElement>(".calendar-strip-range").forEach(p => { p.style.display = "none"; });
@@ -203,7 +210,7 @@ export function CalendarDetailPage({
     if (!strip) return;
     const panel = strip.querySelector<HTMLElement>(`[data-week="${sundayStartOf(iso)}"]`);
     if (!panel) return;
-    strip.scrollTo({ left: panel.offsetLeft - strip.offsetLeft, behavior: smooth ? "smooth" : "auto" });
+    strip.scrollTo({ left: panel.offsetLeft - (single ? 0 : strip.offsetLeft), behavior: smooth ? "smooth" : "auto" });
   };
 
   const snapTimelineTo = (iso: string, smooth: boolean) => {
@@ -250,19 +257,14 @@ export function CalendarDetailPage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [center]);
 
-  // 每页天数变化后：按新列宽重新对齐选中日
-  const didMountDppRef = useRef(false);
+  // Each density has its own keyed layout. Keep the selected week aligned on resize.
   useEffect(() => {
-    if (!didMountDppRef.current) {
-      didMountDppRef.current = true;
-      return;
-    }
-    requestAnimationFrame(() => {
-      snapTimelineTo(selectedRef.current, false);
-      updateRangePill(daysRef.current.indexOf(selectedRef.current));
-    });
+    if (!single || !stripRef.current || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => snapStripTo(selectedRef.current, false));
+    observer.observe(stripRef.current);
+    return () => observer.disconnect();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [daysPerPage]);
+  }, [single]);
 
   // 时间轴横向滚动：灰胶囊逐帧跟随；索引变化立即联动选中
   const handleTimelineScroll = () => {
@@ -302,6 +304,10 @@ export function CalendarDetailPage({
   const nowLabel = `${String(Math.floor(nowMinutes / 60)).padStart(2, "0")}:${String(nowMinutes % 60).padStart(2, "0")}`;
 
   const gotoToday = () => {
+    if (selectedRef.current === todayIso) {
+      snapStripTo(todayIso, true);
+      return;
+    }
     if (!daysRef.current.includes(todayIso)) {
       selectedRef.current = todayIso;
       setSelectedIso(todayIso);
@@ -313,6 +319,7 @@ export function CalendarDetailPage({
   };
 
   const selectedDate = parseIsoDate(selectedIso);
+  const entries = itemsByDate.get(selectedIso) ?? [];
   const backLabel = `${selectedDate.getMonth() + 1}月`;
 
   return (
@@ -322,6 +329,7 @@ export function CalendarDetailPage({
           <span aria-hidden="true">‹</span> {backLabel}
         </button>
         <span className="calendar-topbar-space" />
+        {single && <span className="calendar-agenda-owner">{ownerName}的日程</span>}
         <button type="button" className="calendar-icon-btn" onClick={onOpenDaysPicker} aria-label="每页天数">
           <Columns2 size={17} />
         </button>
@@ -341,12 +349,14 @@ export function CalendarDetailPage({
       <div className="calendar-week-strip hide-scrollbar" ref={stripRef}>
         {weeks.map(weekStart => (
           <div key={weekStart} className="calendar-strip-panel" data-week={weekStart}>
-            <i className="calendar-strip-range" style={{ display: "none" }} aria-hidden="true" />
-            <i className="calendar-strip-bubble" style={{ display: "none" }} aria-hidden="true" />
+            {!single && <>
+              <i className="calendar-strip-range" style={{ display: "none" }} aria-hidden="true" />
+              <i className="calendar-strip-bubble" style={{ display: "none" }} aria-hidden="true" />
+            </>}
             {Array.from({ length: 7 }, (_, i) => {
               const iso = addDaysIso(weekStart, i);
               const d = parseIsoDate(iso);
-              const lunar = getLunarInfoByIso(iso);
+              const lunar = single ? null : getLunarInfoByIso(iso);
               const cycle = cycleMap?.get(iso) ?? null;
               return (
                 <button
@@ -354,12 +364,13 @@ export function CalendarDetailPage({
                   type="button"
                   className="calendar-strip-cell"
                   data-date={iso}
+                  aria-pressed={single ? iso === selectedIso : undefined}
                   data-today={iso === todayIso ? "true" : undefined}
                   onClick={() => applySelection(iso, { fromStrip: true })}
                   aria-label={`${d.getMonth() + 1}月${d.getDate()}日`}
                 >
                   <span className="calendar-strip-num">{d.getDate()}</span>
-                  <span className="calendar-strip-lunar">{lunar?.cellLabel ?? ""}</span>
+                  {!single && <span className="calendar-strip-lunar">{lunar?.cellLabel ?? ""}</span>}
                   {cycle ? <i className="calendar-cycle-dot calendar-strip-cycle" data-type={cycle.type} aria-hidden="true" /> : null}
                 </button>
               );
@@ -370,7 +381,33 @@ export function CalendarDetailPage({
 
       {cyclePanel}
 
-      {/* 列头版头：固定在时间轴上方，横向随时间轴同步滚动 */}
+      {single ? <>
+        <div className="calendar-agenda-heading">
+          <strong>{backLabel}{selectedDate.getDate()}日</strong>
+          <span>星期{WEEKDAY_CN[selectedDate.getDay()]}</span>
+          <span>{entries.length} 项安排</span>
+        </div>
+        <div className="calendar-agenda-list hide-scrollbar" key={selectedIso}>
+          {!entries.length && <p className="calendar-agenda-empty">这一天还没有安排</p>}
+          {entries.map(item => {
+            const active = selectedIso === todayIso && timeToMinutes(item.startTime) <= nowMinutes &&
+              nowMinutes < timeToMinutes(item.endTime);
+            return <button key={item.id} type="button" className="calendar-agenda-row"
+              data-source={item.source} data-current={active || undefined} onClick={() => onEditItem(item)}>
+              <span className="calendar-agenda-time"><b>{item.startTime}</b><small>{item.endTime}</small></span>
+              <span className="calendar-agenda-card">
+                <span className="calendar-agenda-title">{item.title}
+                  {active && <small>进行中</small>}
+                </span>
+                <span className="calendar-agenda-meta">
+                  <i aria-hidden="true" />{sourceLabels[item.source]}
+                  {item.location && item.location !== "无" ? " · " + item.location : ""}
+                </span>
+              </span>
+            </button>;
+          })}
+        </div>
+      </> : <>
       <div className="calendar-tl-headrow">
         <div className="calendar-tl-headrow-gutter" aria-hidden="true" />
         <div
@@ -453,6 +490,7 @@ export function CalendarDetailPage({
         </div>
       </div>
 
+      </>}
       <div className="calendar-float-bar">
         <button type="button" className="calendar-pill-btn" onClick={gotoToday}>
           今天

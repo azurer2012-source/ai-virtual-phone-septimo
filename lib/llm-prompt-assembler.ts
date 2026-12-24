@@ -58,6 +58,7 @@ export interface AssemblerInput {
     nativeToolHistory?: boolean;
     initialStateValues?: StateValue[];
     separateRuntimeContext?: boolean;
+    privateSchedule?: { current: string; upcoming: string };
     runtimeTimeEnabled?: boolean;
     followUpCount?: number;
     followUpDelay?: number;
@@ -648,8 +649,10 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
     // {{state}} is the explicit state update input; keep it separate from chat history/short-term memory.
     const latestStateValues = input.initialStateValues ?? findLatestStateValues(history);
     const stateStr = formatStateValuesForPrompt(latestStateValues);
-    const runtimeContext = input.separateRuntimeContext && preset
-        ? createChatRuntimeContext(input.runtimeTimeEnabled !== false, Boolean(input.statusRegionSection?.trim())) : undefined;
+    const privateSchedule = appId === "chat" ? input.privateSchedule : undefined;
+    const runtimeContext = (input.separateRuntimeContext || privateSchedule) && preset
+        ? createChatRuntimeContext(!input.separateRuntimeContext || input.runtimeTimeEnabled !== false,
+            Boolean(input.statusRegionSection?.trim()), !input.separateRuntimeContext) : undefined;
 
     if (preset) {
         // ════════════════════════════════════════════════════════
@@ -679,7 +682,7 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
         engine.musicLocal = input.musicLocal ?? "";
         engine.musicCloud = input.musicCloud ?? "";
         engine.musicOnlineHint = input.musicOnlineHint ?? "";
-        engine.currentSchedule = input.currentSchedule ?? "";
+        engine.currentSchedule = privateSchedule?.current ?? input.currentSchedule ?? "";
         engine.vnScenes = input.vnScenes ?? "";
         engine.vnSprites = input.vnSprites ?? "";
         engine.vnBeats = input.vnBeats ?? "";
@@ -770,7 +773,9 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
 
             if (p.marker) {
 
-                let markerContent = getMarkerContent(
+                let markerContent = p.identifier === "calendarSchedule" && privateSchedule && runtimeContext
+                    ? runtimeContext.scheduleMarker(privateSchedule)
+                    : getMarkerContent(
                     p.identifier, character, userPersonaText,
                     wbBeforeEntries, wbAfterEntries,
                     scheduleSummary,

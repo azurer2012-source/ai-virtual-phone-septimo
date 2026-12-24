@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Bot, Check, ChevronLeft, HeartPulse, Plus, Trash2, Wand2, X } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { Bot, CalendarDays, Check, ChevronLeft, HeartPulse, Plus, Trash2, Wand2, X } from "lucide-react";
 import { Avatar } from "./ui/primitives";
 import { SessionCustomCSS } from "@/components/ui/session-custom-css";
 import CSSSchemeBar from "@/components/ui/css-scheme-picker";
@@ -44,6 +44,8 @@ import {
   validateMenstrualSettings,
   type MenstrualRecord,
 } from "@/lib/menstrual-storage";
+import { CalendarRoutineModal } from "./calendar/routine-modal";
+import { originalRoutineDate } from "@/lib/calendar-routines";
 import { CalendarMonthPage } from "./calendar/month-page";
 import { CalendarDetailPage } from "./calendar/detail-page";
 import { CalendarEventEditModal, type CalendarEventDraft } from "./calendar/event-edit-modal";
@@ -137,7 +139,8 @@ export function PhoneCalendarApp({
   const [view, setView] = useState<"month" | "detail">("month");
   const [selectedDate, setSelectedDate] = useState<string>(todayIso);
   const [detailKey, setDetailKey] = useState(0);
-  const [ownerPlans, setOwnerPlans] = useState<CalendarWeekPlan[]>([]);
+  const [calendarRevision, setCalendarRevision] = useState(0);
+  const [showRoutines, setShowRoutines] = useState(false);
   const [config, setConfig] = useState(() => loadCalendarConfig());
   const [menstrualConfig, setMenstrualConfig] = useState(() => loadMenstrualConfig());
   const [menstrualRecords, setMenstrualRecords] = useState<MenstrualRecord[]>(() => loadMenstrualRecords());
@@ -146,11 +149,9 @@ export function PhoneCalendarApp({
   const [showMenstrualSettings, setShowMenstrualSettings] = useState(false);
   const [isGenerating, setIsGenerating] = useState(false);
   const [showGenerateConfirm, setShowGenerateConfirm] = useState(false);
-  const [showAutoConfirm, setShowAutoConfirm] = useState(false);
+  const [autoConfirm, setAutoConfirm] = useState<"weeklyOwners" | "chatSyncOwners" | null>(null);
   const [fabMenuOpen, setFabMenuOpen] = useState(false);
-  const autoAttemptedRef = useRef<Set<string>>(new Set());
   const [editingItem, setEditingItem] = useState<(CalendarEventDraft & { originalDate?: string }) | null>(null);
-  const autoGenerateEnabled = config.autoGenerateEnabled;
 
   const [menstrualDraft, setMenstrualDraft] = useState<{
     cycleLength: string;
@@ -197,7 +198,19 @@ export function PhoneCalendarApp({
     () => owners.find(owner => owner.key === selectedKey) ?? owners[0] ?? null,
     [owners, selectedKey],
   );
+  const chatSyncEnabled = !!selectedOwner && !!config.chatSyncOwners?.includes(selectedOwner.ownerId);
+  const weeklyEnabled = !!selectedOwner && !!config.weeklyOwners?.includes(selectedOwner.ownerId);
+  const autoEnabled = autoConfirm === "weeklyOwners" ? weeklyEnabled : chatSyncEnabled;
+  const autoLabel = autoConfirm === "weeklyOwners" ? "每周自主计划" : "聊天自动更新";
   const weekStart = useMemo(() => getWeekStartIso(parseIsoDate(selectedDate)), [selectedDate]);
+
+  const ownerPlans = useMemo<CalendarWeekPlan[]>(() => {
+    const today = parseIsoDate(todayIso);
+    return selectedOwner ? loadOwnerCalendarPlans(selectedOwner.ownerType, selectedOwner.ownerId, {
+      from: new Date(today.getFullYear(), today.getMonth() - 13, 1),
+      to: new Date(today.getFullYear(), today.getMonth() + 14, 0),
+    }) : [];
+  }, [selectedOwner, todayIso, calendarRevision]);
 
   const itemsByDate = useMemo(() => {
     const map = new Map<string, CalendarScheduleItem[]>();
@@ -236,48 +249,13 @@ export function PhoneCalendarApp({
     setOwners(buildOwnerOptions());
   }, []);
 
-  const refreshPlans = () => {
-    if (!selectedOwner) return;
-    setOwnerPlans(loadOwnerCalendarPlans(selectedOwner.ownerType, selectedOwner.ownerId));
-  };
+  const refreshPlans = () => setCalendarRevision(value => value + 1);
 
   useEffect(() => {
-    if (!selectedOwner) return;
-    setOwnerPlans(loadOwnerCalendarPlans(selectedOwner.ownerType, selectedOwner.ownerId));
-  }, [selectedOwner]);
+    window.addEventListener("calendar-updated", refreshPlans);
+    return () => window.removeEventListener("calendar-updated", refreshPlans);
+  }, []);
 
-  // 聊天/工具调用改动日程后刷新
-  useEffect(() => {
-    const handler = () => {
-      if (!selectedOwner) return;
-      setOwnerPlans(loadOwnerCalendarPlans(selectedOwner.ownerType, selectedOwner.ownerId));
-    };
-    window.addEventListener("calendar-updated", handler);
-    return () => window.removeEventListener("calendar-updated", handler);
-  }, [selectedOwner]);
-
-  // 每周自动生成（仅角色）
-  useEffect(() => {
-    if (!selectedOwner || !autoGenerateEnabled || selectedOwner.ownerType !== "character" || isGenerating) return;
-    const autoKey = `${selectedOwner.ownerType}:${selectedOwner.ownerId}:${weekStart}`;
-    if (autoAttemptedRef.current.has(autoKey)) return;
-    const existing = loadOwnerCalendarPlans(selectedOwner.ownerType, selectedOwner.ownerId)
-      .find(plan => plan.weekStart === weekStart);
-    if (existing && existing.items.length > 0) return;
-    void (async () => {
-      autoAttemptedRef.current.add(autoKey);
-      setIsGenerating(true);
-      const result = await generateWeeklyCalendarSchedule(selectedOwner.ownerType, selectedOwner.ownerId, weekStart);
-      setIsGenerating(false);
-      if (!result.success) {
-        onNotice?.(result.error || "自动生成失败");
-        return;
-      }
-      refreshPlans();
-      onNotice?.("已自动生成本周角色日程");
-    })();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoGenerateEnabled, isGenerating, selectedOwner, weekStart]);
 
   // ── 事件编辑 ──
   const openNewDraft = (date: string) => {
@@ -298,6 +276,7 @@ export function PhoneCalendarApp({
       date: item.date,
       endDate: item.date,
       originalDate: item.date,
+      occurrence: !!originalRoutineDate(item.id),
       startTime: item.startTime,
       endTime: item.endTime,
       location: item.location,
@@ -324,14 +303,6 @@ export function PhoneCalendarApp({
     if (dayCount > 31) {
       onNotice?.("一次最多创建 31 天的日程");
       return;
-    }
-    const firstWeekStart = getWeekStartIso(parseIsoDate(startDate));
-    // 跨周移动：先从原来的周删除
-    if (editingItem.id && editingItem.originalDate) {
-      const originalWeekStart = getWeekStartIso(parseIsoDate(editingItem.originalDate));
-      if (originalWeekStart !== firstWeekStart) {
-        deleteCalendarScheduleItem(selectedOwner.ownerType, selectedOwner.ownerId, originalWeekStart, editingItem.id);
-      }
     }
     // 多天：第一天沿用原 id（编辑场景），其余每天各生成一条独立日程
     for (let offset = 0; offset < dayCount; offset++) {
@@ -361,7 +332,7 @@ export function PhoneCalendarApp({
     deleteCalendarScheduleItem(selectedOwner.ownerType, selectedOwner.ownerId, targetWeekStart, editingItem.id);
     setEditingItem(null);
     refreshPlans();
-    onNotice?.("日程已删除");
+    onNotice?.(editingItem.occurrence ? "已取消这一次，其他日期不变" : "日程已删除");
   };
 
   const handleGenerate = async () => {
@@ -375,7 +346,7 @@ export function PhoneCalendarApp({
       return;
     }
     refreshPlans();
-    onNotice?.("本周日程已生成");
+    onNotice?.(result.items?.length ? "已补充 " + result.items.length + " 项日程" : "本周没有新增安排");
   };
 
   // ── 经期 ──
@@ -522,7 +493,8 @@ export function PhoneCalendarApp({
   };
 
   return (
-    <div className="calendar-app-shell" data-calendar-theme={config.theme}>
+    <div className="calendar-app-shell" data-calendar-theme={config.theme}
+      data-calendar-agenda={view === "detail" && config.daysPerPage === 1 ? "true" : undefined}>
       {appliedCalendarCss && <SessionCustomCSS css={appliedCalendarCss} scope=".calendar-app-shell" />}
       <div className="calendar-app">
         {view === "month" ? (
@@ -537,7 +509,8 @@ export function PhoneCalendarApp({
           />
         ) : (
           <CalendarDetailPage
-            key={detailKey}
+            key={detailKey + ":" + config.daysPerPage}
+            ownerName={selectedOwner?.name || "我"}
             initialDate={selectedDate}
             todayIso={todayIso}
             itemsByDate={itemsByDate}
@@ -570,6 +543,17 @@ export function PhoneCalendarApp({
               <button
                 type="button"
                 className="calendar-fab-menu-item"
+                onClick={() => {
+                  setFabMenuOpen(false);
+                  setShowRoutines(true);
+                }}
+              >
+                <CalendarDays size={15} />
+                日常安排
+              </button>
+              <button
+                type="button"
+                className="calendar-fab-menu-item"
                 disabled={isGenerating}
                 onClick={() => {
                   setFabMenuOpen(false);
@@ -577,20 +561,33 @@ export function PhoneCalendarApp({
                 }}
               >
                 <Wand2 size={15} />
-                {isGenerating ? "生成中…" : "AI 生成本周"}
+                {isGenerating ? "补全中…" : "手动补全本周"}
               </button>
               <button
                 type="button"
                 className="calendar-fab-menu-item"
-                data-on={autoGenerateEnabled ? "true" : undefined}
+                data-on={weeklyEnabled ? "true" : undefined}
                 onClick={() => {
                   setFabMenuOpen(false);
-                  setShowAutoConfirm(true);
+                  setAutoConfirm("weeklyOwners");
+                }}
+              >
+                <CalendarDays size={15} />
+                每周自主计划
+                <i className="calendar-fab-menu-state">{weeklyEnabled ? "已开" : "已关"}</i>
+              </button>
+              <button
+                type="button"
+                className="calendar-fab-menu-item"
+                data-on={chatSyncEnabled ? "true" : undefined}
+                onClick={() => {
+                  setFabMenuOpen(false);
+                  setAutoConfirm("chatSyncOwners");
                 }}
               >
                 <Bot size={15} />
-                每周自动生成
-                <i className="calendar-fab-menu-state">{autoGenerateEnabled ? "已开" : "已关"}</i>
+                聊天自动更新
+                <i className="calendar-fab-menu-state">{chatSyncEnabled ? "已开" : "已关"}</i>
               </button>
             </div>
           ) : null}
@@ -711,6 +708,15 @@ export function PhoneCalendarApp({
             </div>
           </div>
         </div>
+      )}
+
+      {showRoutines && selectedOwner?.ownerType === "character" && (
+        <CalendarRoutineModal key={selectedOwner.ownerId} ownerId={selectedOwner.ownerId} name={selectedOwner.name}
+          onClose={() => setShowRoutines(false)} onSaved={() => {
+            setShowRoutines(false);
+            refreshPlans();
+            onNotice?.("日常安排已保存，从今天起生效");
+          }} />
       )}
 
       {editingItem && (
@@ -864,9 +870,9 @@ export function PhoneCalendarApp({
         <div className="modal-overlay calendar-edit-modal-overlay" onClick={() => setShowGenerateConfirm(false)}>
           <div className="calendar-edit-modal calendar-confirm-dialog" onClick={e => e.stopPropagation()}>
             <Wand2 size={26} className="calendar-confirm-icon" />
-            <div className="calendar-confirm-title">确认生成日程？</div>
+            <div className="calendar-confirm-title">补全本周日程？</div>
             <div className="calendar-confirm-desc">
-              将为 <strong>{selectedOwner.name}</strong> 生成一周日程并覆盖当前已有 AI 安排（手动添加的保留）
+              调用日历 API，为 <strong>{selectedOwner.name}</strong> 补充本周遗漏的安排。保留已有日程，仅填补未来的空闲时段。
             </div>
             <div className="calendar-confirm-footer">
               <button type="button" className="calendar-block-btn" data-variant="ghost" onClick={() => setShowGenerateConfirm(false)}>取消</button>
@@ -886,31 +892,38 @@ export function PhoneCalendarApp({
         </div>
       )}
 
-      {showAutoConfirm && selectedOwner && (
-        <div className="modal-overlay calendar-edit-modal-overlay" onClick={() => setShowAutoConfirm(false)}>
+      {autoConfirm && selectedOwner && (
+        <div className="modal-overlay calendar-edit-modal-overlay" onClick={() => setAutoConfirm(null)}>
           <div className="calendar-edit-modal calendar-confirm-dialog" onClick={e => e.stopPropagation()}>
             <Bot size={26} className="calendar-confirm-icon" />
             <div className="calendar-confirm-title">
-              {autoGenerateEnabled ? "关闭自动生成？" : "开启自动生成？"}
+              {autoEnabled ? "关闭" : "开启"}{autoLabel}？
             </div>
             <div className="calendar-confirm-desc">
-              {autoGenerateEnabled
-                ? "关闭后将不再自动为角色生成每周日程"
-                : <>每周将自动为 <strong>{selectedOwner.name}</strong> 生成日程安排</>}
+              {autoEnabled
+                ? <>停止为 <strong>{selectedOwner.name}</strong> 执行{autoLabel}，已有安排会保留。</>
+                : autoConfirm === "weeklyOwners"
+                ? <>开启后立即检查本周。以后每周首次打开 Float 时，<strong>{selectedOwner.name}</strong> 会根据兴趣和近期经历安排自己的事。使用日历 API，可能产生费用。</>
+                : <>与 <strong>{selectedOwner.name}</strong> 的线上或线下私聊出现约定、改期或取消线索时，会将近期对话片段发送给日历绑定的 API，可能产生费用。只调整相关事项，手动安排保留。</>}
             </div>
             <div className="calendar-confirm-footer">
-              <button type="button" className="calendar-block-btn" data-variant="ghost" onClick={() => setShowAutoConfirm(false)}>取消</button>
+              <button type="button" className="calendar-block-btn" data-variant="ghost" onClick={() => setAutoConfirm(null)}>取消</button>
               <button
                 type="button"
                 className="calendar-block-btn"
                 data-variant="primary"
                 onClick={() => {
-                  const next = !autoGenerateEnabled;
-                  const nextConfig = { ...config, autoGenerateEnabled: next };
+                  const next = !autoEnabled;
+                  const current = loadCalendarConfig();
+                  const owners = new Set(current[autoConfirm]);
+                  if (next) owners.add(selectedOwner.ownerId);
+                  else owners.delete(selectedOwner.ownerId);
+                  const nextConfig = { ...current, autoGenerateEnabled: false, [autoConfirm]: [...owners] };
                   setConfig(nextConfig);
                   saveCalendarConfig(nextConfig);
-                  setShowAutoConfirm(false);
-                  onNotice?.(next ? "已开启每周自动生成" : "已关闭每周自动生成");
+                  setAutoConfirm(null);
+                  if (next && autoConfirm === "weeklyOwners") window.dispatchEvent(new Event("calendar-weekly-enabled"));
+                  onNotice?.((next ? "已开启" : "已关闭") + autoLabel);
                 }}
               >
                 确认

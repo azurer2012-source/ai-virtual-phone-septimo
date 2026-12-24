@@ -1875,7 +1875,25 @@ export const CALENDAR_CSS_EXAMPLE = `/* ═════════════�
   /* background: var(--c-calendar-ev-blue-bg); */
 }
 
-/* ━━ 双日时间轴 ━━ */
+/* ━━ 单日清单 ━━ */
+/* 不填时跟随上方主题。卡片用 surface，进行中用 ev-blue-bg，时间用 sub。 */
+.calendar-app-shell {
+  /* --c-calendar-agenda-card: #FFFBF4; */
+  /* --c-calendar-agenda-active: #F6E3C5; */
+  /* --c-calendar-agenda-time: #796752; */
+  /* --c-calendar-dot-routine: #5C574E; */     /* 固定作息 */
+  /* --c-calendar-dot-plan: #35617C; */        /* 个人计划 */
+  /* --c-calendar-dot-manual: #4C6B35; */      /* 手动安排 */
+  /* --c-calendar-dot-appointment: #A04A4E; */ /* 约定 */
+}
+.calendar-agenda-card {
+  /* border-radius: 14px; */
+}
+.calendar-agenda-meta {
+  /* font-size: 13px; */
+}
+
+/* ━━ 多日时间轴（2、3、5、7 天） ━━ */
 .calendar-tl-event {
   /* border-radius: 10px; */
   /* border-left-width: 5px; */
@@ -1891,6 +1909,9 @@ export const CALENDAR_CSS_EXAMPLE = `/* ═════════════�
 }
 
 /* ━━ 经期打卡行 ━━ */
+.calendar-app-shell {
+  /* --c-calendar-cycle-ink: #854553; */  /* 经期按钮文字与爱心图标 */
+}
 .calendar-cycle-line {
   /* border-bottom: none; */
 }

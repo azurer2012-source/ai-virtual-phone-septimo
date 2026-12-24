@@ -60,9 +60,12 @@ let database: Promise<IDBDatabase> | undefined;
 export function openDiagnosticDatabase() {
     if (database) return database;
     database = new Promise<IDBDatabase>((resolve, reject) => {
-        const request = indexedDB.open("float-chat-diagnostics-v1", 4);
+        const request = indexedDB.open("float-chat-diagnostics-v1", 5);
         request.onupgradeneeded = () => {
             const db = request.result;
+            if (!db.objectStoreNames.contains("calendarTasks")) {
+                db.createObjectStore("calendarTasks", { keyPath: "id" }).createIndex("at", "at");
+            }
             if (!db.objectStoreNames.contains("momentPosts")) {
                 db.createObjectStore("momentPosts", { keyPath: "id" }).createIndex("at", "at");
             }
@@ -358,7 +361,40 @@ export async function loadObRetryTasks(): Promise<ObRetryTask[]> {
     return loadBackgroundTasks("obRetries", "due");
 }
 
-function saveBackgroundTask(name: string, index: string, task: ObRetryTask | MomentPostTask) {
+export type CalendarTask = {
+    id: string;
+    at: number;
+    characterId: string;
+    trigger: "weekly" | "manual" | "online" | "offline";
+    state: "running" | "added" | "moved" | "cancelled" | "unchanged" | "stale" | "invalid" | "failed" | "missing_api" | "protected";
+    count?: number;
+    requestId?: string;
+    http?: number;
+    week?: string;
+};
+
+export function loadCalendarTasks(): Promise<CalendarTask[]> {
+    return loadBackgroundTasks("calendarTasks", "at");
+}
+
+export async function trackCalendarTask<T>(characterId: string, trigger: CalendarTask["trigger"],
+    run: (task: CalendarTask) => Promise<T>, week?: string): Promise<T> {
+    const task: CalendarTask = { id: "calendar-" + crypto.randomUUID(), characterId, at: Date.now(), trigger, week, state: "running" };
+    saveBackgroundTask("calendarTasks", "at", { ...task });
+    try {
+        return await run(task);
+    } catch (error) {
+        task.state = error instanceof Error && /未绑定日历 API|日历 API 配置不存在/.test(error.message) ? "missing_api" : "failed";
+        const status = (error as { details?: { httpStatus?: number } })?.details?.httpStatus;
+        if (typeof status === "number") task.http = status;
+        throw error;
+    } finally {
+        if (task.state === "running") task.state = "unchanged";
+        saveBackgroundTask("calendarTasks", "at", task);
+    }
+}
+
+function saveBackgroundTask(name: string, index: string, task: ObRetryTask | MomentPostTask | CalendarTask) {
     void openDiagnosticDatabase().then(db => {
         const store = db.transaction(name, "readwrite").objectStore(name);
         store.put(task);

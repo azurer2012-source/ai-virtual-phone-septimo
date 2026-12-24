@@ -13,7 +13,7 @@ import { MemoryDetail, RequestDiagnosticDetail } from "./request-diagnostic-deta
 import { ApiLogEntry } from "./api-log-entry";
 import { getApiLogs } from "@/lib/api-log-store";
 import { loadCharacters } from "@/lib/character-storage";
-import { isToolAnomaly, loadObRetryTasks, loadMomentPostTasks, type MomentPostTask } from "@/lib/chat-diagnostic-trace";
+import { isToolAnomaly, loadObRetryTasks, loadMomentPostTasks, loadCalendarTasks, type CalendarTask, type MomentPostTask } from "@/lib/chat-diagnostic-trace";
 import { pendingObTasks, type ObRetryTask } from "@/lib/ob-write-guard";
 
 function toolName(step: ChatDiagnostic["steps"][number]) {
@@ -124,6 +124,7 @@ export function ChatDiagnosticsDialog({ inline = false, away = false, sessionId,
     const [images, setImages] = useState<ImageDiagnostic[]>([]);
     const [tasks, setTasks] = useState<ObRetryTask[]>([]);
     const [posts, setPosts] = useState<MomentPostTask[]>([]);
+    const [calendar, setCalendar] = useState<CalendarTask[]>([]);
     const [focusedTask, setFocusedTask] = useState<string>();
     const [logRequest, setLogRequest] = useState<string>();
     const logTrigger = useRef<HTMLElement | null>(null);
@@ -231,7 +232,8 @@ export function ChatDiagnosticsDialog({ inline = false, away = false, sessionId,
                 read("图片生成", () => readPhotoDiagnostics(imageTarget)),
                 imageTarget ? [] : read("OB 重试", loadObRetryTasks),
                 globalView ? read("朋友圈发帖", loadMomentPostTasks) : [],
-            ]).then(([rows, imageRows, saved, postRows]) => {
+                globalView ? read("日历更新", loadCalendarTasks) : [],
+            ]).then(([rows, imageRows, saved, postRows, calendarRows]) => {
                 if (!active) return;
                 const matched = mode ? diagnosticsForMessage(rows, mode, messageId) : rows;
                 const roundIds = new Set(matched.map(round => round.id));
@@ -240,6 +242,7 @@ export function ChatDiagnosticsDialog({ inline = false, away = false, sessionId,
                 setTasks([...byId.values()].filter(task => !sessionId || (task.source && roundIds.has(task.source.roundId)) ||
                     matched.some(round => round.steps.some(step => step.ob?.retryId === task.id))).sort((a,b) => b.due - a.due));
                 setPosts(postRows.reverse());
+                setCalendar(calendarRows.reverse());
                 if (firstLoad && messageId && !imageTarget && !initialRequest) {
                     const failed = matched.flatMap(round => round.steps).find(failedStep);
                     const failedImage = unresolvedImages(imageRows.filter(img => img.kind === "chat" && img.sessionId === sessionId &&
@@ -269,7 +272,10 @@ export function ChatDiagnosticsDialog({ inline = false, away = false, sessionId,
         : !showAnomalies || task.state === "failed" || task.state === "unknown" || task.state === "unavailable");
     const visiblePosts = !globalView || selectedRoundId ? [] : posts.filter(post =>
         !showAnomalies || (post.state !== "published" && post.state !== "duplicate"));
-    const backgroundCount = visibleTasks.length + visiblePosts.length;
+    const unconfirmed = (task: CalendarTask) => task.state === "running" && Date.now() - task.at > 15 * 60000;
+    const visibleCalendar = !globalView || selectedRoundId ? [] : calendar.filter(task =>
+        !showAnomalies || unconfirmed(task) || ["failed", "invalid", "missing_api"].includes(task.state));
+    const backgroundCount = visibleTasks.length + visiblePosts.length + visibleCalendar.length;
     const visibleImages = images.filter(image => !selectedRoundId || image.roundId === selectedRoundId);
     const billed = new Set(getOpusLedger().flatMap(group => group.entries.map(item => item.id)));
     const snapshots = new Map(cache.snapshots.map(snapshot => [snapshot.id, snapshot]));
@@ -485,6 +491,28 @@ export function ChatDiagnosticsDialog({ inline = false, away = false, sessionId,
         </details>;
     };
 
+    const renderCalendar = (task: CalendarTask) => {
+        const source = { weekly: "每周自主计划", manual: "手动补全", online: "线上私聊", offline: "线下私聊" }[task.trigger];
+        const result = {
+            running: unconfirmed(task) ? "结果未确认" : "更新中", added: "新增 " + task.count + " 项",
+            moved: "已改期", cancelled: "已取消一项", unchanged: "无需变更", protected: "保留已有安排",
+            stale: "状态已变化，未写入", invalid: "返回内容未通过校验", failed: "更新失败", missing_api: "未配置可用的日历 API",
+        }[task.state];
+        const author = loadCharacters().find(c => c.id === task.characterId)?.name || "角色不可用";
+        return <details key={task.id} data-record={task.id} className="chat-diagnostics-entry">
+            <summary>
+                {task.http !== undefined && <span className="font-normal text-[var(--c-danger)]">HTTP {task.http} · </span>}
+                日历 · {source} · {result}
+                {contextLine(author, task.at)}
+            </summary>
+            {task.week && <p>周起始日 {task.week}</p>}
+            {task.requestId ? <><p>请求编号 {task.requestId}</p>
+                <button type="button" className="ui-btn" onClick={event => {
+                    logTrigger.current = event.currentTarget;
+                    setLogRequest(task.requestId);
+                }}>查看日历请求日志</button></> : <p>暂无关联请求日志。</p>}
+        </details>;
+    };
     const renderPost = (task: MomentPostTask) => {
         const target = task.postId ? { kind: "moment", sessionId: "", objectId: task.postId } as const : undefined;
         const attempts = target ? images.filter(img => img.kind === "moment" && img.objectId === target.objectId) : [];
@@ -538,7 +566,9 @@ export function ChatDiagnosticsDialog({ inline = false, away = false, sessionId,
         return <DiagnosticSection section="background" key="background" title={title} count={backgroundCount}
             expanded={expandedSection === "background"} onToggle={() => toggleSection("background")}>
             {!backgroundCount && !unavailable.length && <p>暂无记录。</p>}
-            {visiblePosts.map(renderPost)}
+            {[...visiblePosts.map(task => ({ at: task.at, node: renderPost(task) })),
+              ...visibleCalendar.map(task => ({ at: task.at, node: renderCalendar(task) }))]
+                .sort((a, b) => b.at - a.at).map(entry => entry.node)}
             {visibleTasks.map(renderRetry)}
         </DiagnosticSection>;
     };
@@ -556,6 +586,7 @@ export function ChatDiagnosticsDialog({ inline = false, away = false, sessionId,
         }
         for (const image of unresolvedImages(images)) events.push({ at: image.at, node: renderImage(image) });
         for (const post of visiblePosts) events.push({ at: post.at, node: renderPost(post) });
+        for (const task of visibleCalendar) events.push({ at: task.at, node: renderCalendar(task) });
         for (const task of visibleTasks) if (!merged.has(task.id)) events.push({ at: task.finishedAt ?? task.due, node: renderRetry(task) });
         return events.length ? events.sort((a, b) => b.at - a.at).map(event => event.node) : unavailable.length ? null : <p>暂无异常。</p>;
     };

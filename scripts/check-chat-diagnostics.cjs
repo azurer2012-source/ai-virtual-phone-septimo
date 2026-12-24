@@ -411,6 +411,14 @@ window.onerror = message => finish("FAIL " + message);
     captureCacheRequest(payload,"chat-a",bigStep.id,bigStep.requestSource,{trace:largeTrace,bodyText:"x".repeat(8_000_001)});
     const big=getCacheDiagnostics().snapshots.find(item=>item.id===bigStep.id);
     check(big?.bodyReleased && !big.body && big.bodyChars===8_000_001,"oversized snapshot discarded metadata or retained text");
+    const {trackCalendarTask,loadCalendarTasks}=require("./chat-diagnostic-trace");
+    await trackCalendarTask("demo","weekly", async task=>{
+        task.requestId="calendar-test"; task.state="added"; task.count=2;
+    },"2026-12-21");
+    await trackCalendarTask("demo","offline",async()=>{throw Error("未绑定日历 API，请检查");}).catch(()=>{});
+    const calendar=await loadCalendarTasks();
+    check(calendar.length===2 && calendar.some(t=>t.state==="added" && t.count===2 && t.requestId==="calendar-test") &&
+      calendar.some(t=>t.state==="missing_api"),"calendar diagnostics migration or update failed");
     const {saveMomentPostTask,loadMomentPostTasks}=require("./chat-diagnostic-trace");
     const atPost=Date.now();
     for(const id of ["one","two"]) saveMomentPostTask({id,at:atPost,characterId:"demo",trigger:"immediate",

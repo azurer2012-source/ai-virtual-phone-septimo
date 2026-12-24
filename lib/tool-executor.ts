@@ -40,6 +40,7 @@ import {
     loadOwnerCalendarPlans,
     upsertCalendarScheduleItem,
 } from "./calendar-storage";
+import { originalRoutineDate } from "./calendar-routines";
 import type { CalendarOwnerType, CalendarScheduleItem } from "./calendar-types";
 import {
     formatIsoDate,
@@ -2028,16 +2029,14 @@ function executeCalendarAddTool(args: Record<string, unknown>, characterId: stri
 }
 
 function executeCalendarUpdateTool(args: Record<string, unknown>, characterId: string): ToolResult {
-    const found = findCalendarItemByArgs(args, "character", characterId);
-    if (!found) return calendarToolFailure("修改日程", "未找到匹配的日程", "未找到要修改的日程");
+    // For an update, date is the destination. Never guess which repetition is being moved.
+    const found = findCalendarItemByArgs({ ...args, date: undefined }, "character", characterId);
+    if (!found) return calendarToolFailure("修改日程", "无法唯一定位日程，请先查看原日期日程，再用 itemId 修改", "请确认要修改的日程");
 
     const parsed = parseCalendarDraft(args);
     if (!parsed.ok) return calendarToolFailure("修改日程", parsed.error, parsed.notice);
 
     const nextWeekStart = getWeekStartIso(parseIsoDate(parsed.item.date));
-    if (found.weekStart !== nextWeekStart) {
-        deleteCalendarScheduleItem("character", characterId, found.weekStart, found.item.id);
-    }
     upsertCalendarScheduleItem("character", characterId, nextWeekStart, {
         ...parsed.item,
         id: found.item.id,
@@ -2098,7 +2097,7 @@ function parseCalendarDraft(args: Record<string, unknown>): CalendarDraftParseRe
             location,
             title,
             emoji,
-            source: "generated",
+            source: "appointment",
         },
     };
 }
@@ -2123,20 +2122,27 @@ function findCalendarItemByArgs(
     const date = normalizeCalendarDate(args.date, { fallbackToToday: false });
 
     if (itemId) {
-        for (const plan of loadOwnerCalendarPlans(ownerType, ownerId)) {
+        const original = originalRoutineDate(itemId);
+        const range = original ? { from: parseIsoDate(original), to: parseIsoDate(original) } : undefined;
+        for (const plan of loadOwnerCalendarPlans(ownerType, ownerId, range)) {
             const found = plan.items.find(item => item.id === itemId);
             if (found) return { weekStart: plan.weekStart, item: found };
         }
+        return null;
     }
 
     if (!keyword) return null;
+    const matches: { weekStart: string; item: CalendarScheduleItem }[] = [];
     for (const weekStart of getCalendarSearchWeekStarts(date)) {
         const plan = loadCalendarWeekPlan(ownerType, ownerId, weekStart);
         if (!plan) continue;
-        const found = plan.items.find(item => calendarKeywordMatch(keyword, item.title, item.location));
-        if (found) return { weekStart, item: found };
+        for (const item of plan.items) {
+            if (calendarKeywordMatch(keyword, item.title, item.location)) matches.push({ weekStart, item });
+        }
     }
-    return null;
+    const exact = date ? matches.filter(m => m.item.date === date) : [];
+    if (exact.length === 1) return exact[0];
+    return matches.length === 1 && !originalRoutineDate(matches[0].item.id) ? matches[0] : null;
 }
 
 function getCalendarSearchWeekStarts(dateHint: string | null): string[] {

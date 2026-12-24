@@ -1,6 +1,8 @@
-import type { CalendarColorKey, CalendarOwnerType, CalendarScheduleItem, CalendarWeekPlan } from "./calendar-types";
+import { expandRoutines, originalRoutineDate, routineConflict } from "./calendar-routines";
+import type { CalendarRoutine, RoutineDraft, CalendarColorKey, CalendarOwnerType, CalendarScheduleItem, CalendarWeekPlan } from "./calendar-types";
 import {
   formatIsoDate,
+  parseIsoDate,
   getOwnerStorageKey,
   getWeekDates,
   getWeekStartIso,
@@ -13,7 +15,7 @@ import {
   sortScheduleItems,
   timeToMinutes,
 } from "./calendar-utils";
-import { kvGet, kvSet, registerKvMigration } from "./kv-db";
+import { kvGet, kvReadPersisted, kvSet, registerKvMigration } from "./kv-db";
 
 const STORAGE_KEY = "ai_phone_calendar_plans_v1";
 const CALENDAR_CONFIG_KEY = "ai_phone_calendar_config_v1";
@@ -22,19 +24,22 @@ registerKvMigration(CALENDAR_CONFIG_KEY);
 
 type PersistedCalendarStore = {
   plans: CalendarWeekPlan[];
+  routines?: CalendarRoutine[];
 };
 
 export type CalendarConfig = {
+  weeklyOwners?: string[];
+  chatSyncOwners?: string[];
   autoGenerateEnabled: boolean;
   theme: string;
-  /** 详情页时间轴一页显示的天数（1/2/3/5/7），默认 2 */
+  /** 1 为单日清单，2/3/5/7 为多日时间轴 */
   daysPerPage: number;
 };
 
 const DEFAULT_CALENDAR_CONFIG: CalendarConfig = {
   autoGenerateEnabled: false,
   theme: "light",
-  daysPerPage: 2,
+  daysPerPage: 1,
 };
 
 export const CALENDAR_DAYS_PER_PAGE_OPTIONS = [1, 2, 3, 5, 7] as const;
@@ -68,7 +73,8 @@ function loadStore(): PersistedCalendarStore {
     const raw = kvGet(STORAGE_KEY);
     if (!raw) return { plans: [] };
     const parsed = JSON.parse(raw) as Partial<PersistedCalendarStore>;
-    return { plans: Array.isArray(parsed.plans) ? parsed.plans : [] };
+    return { ...parsed, plans: Array.isArray(parsed.plans) ? parsed.plans : [],
+      routines: Array.isArray(parsed.routines) ? parsed.routines : [] };
   } catch {
     return { plans: [] };
   }
@@ -86,6 +92,8 @@ export function loadCalendarConfig(): CalendarConfig {
     if (!raw) return { ...DEFAULT_CALENDAR_CONFIG };
     const parsed = { ...DEFAULT_CALENDAR_CONFIG, ...JSON.parse(raw) } as CalendarConfig;
     parsed.theme = normalizeCalendarTheme(parsed.theme);
+    if (!Array.isArray(parsed.chatSyncOwners)) parsed.chatSyncOwners = [];
+    if (!Array.isArray(parsed.weeklyOwners)) parsed.weeklyOwners = [];
     parsed.daysPerPage = normalizeCalendarDaysPerPage(parsed.daysPerPage);
     return parsed;
   } catch {
@@ -98,77 +106,111 @@ export function saveCalendarConfig(config: CalendarConfig): void {
   kvSet(CALENDAR_CONFIG_KEY, JSON.stringify(config));
 }
 
+export function loadCharacterRoutines(ownerId: string): RoutineDraft[] {
+  return (loadStore().routines ?? []).filter(r => r.ownerId === ownerId && !r.until)
+    .map(({ id, days, title, location, startTime, endTime, emoji, colorKey }) =>
+      ({ id, days, title, location, startTime, endTime, emoji, colorKey }));
+}
+
+export function saveCharacterRoutines(ownerId: string, rows: RoutineDraft[], previous: RoutineDraft[]) {
+  const error = routineConflict(rows);
+  if (error) throw new Error(error);
+  if (!ownerId || JSON.stringify(previous) !== JSON.stringify(loadCharacterRoutines(ownerId))) {
+    throw new Error("作息已有变化，请返回后重新打开");
+  }
+  const store = loadStore();
+  const today = formatIsoDate(new Date());
+  const updatedAt = new Date().toISOString();
+  const unchanged = new Set(previous.filter(old =>
+    rows.some(row => row.id === old.id && JSON.stringify(old) === JSON.stringify(row))).map(row => row.id));
+  const routines: CalendarRoutine[] = [];
+  for (const rule of store.routines ?? []) {
+    if (rule.ownerId !== ownerId || rule.until || unchanged.has(rule.id)) routines.push(rule);
+    else if (rule.from < today) routines.push({ ...rule, until: today });
+  }
+  for (const row of rows) {
+    if (!unchanged.has(row.id)) routines.push({ ...row, ownerId, from: today, updatedAt });
+  }
+  saveStore({ ...store, routines });
+}
+
+function storedWeek(store: PersistedCalendarStore, type: CalendarOwnerType, id: string, start: string) {
+  return store.plans.find(p => p.ownerType === type && p.ownerId === id && p.weekStart === start);
+}
+
+function readWeek(store: PersistedCalendarStore, ownerType: CalendarOwnerType, ownerId: string,
+  weekStart: string, rules: CalendarRoutine[]): CalendarWeekPlan | null {
+  const plan = storedWeek(store, ownerType, ownerId, weekStart);
+  const instances = expandRoutines(rules, weekStart).filter(item => !plan?.skipped?.includes(item.id));
+  if (!plan && !instances.length) return null;
+  const saved = (plan?.items ?? []).filter(item => isCalendarTimeRangeAllowed(item.startTime, item.endTime))
+    .map(item => ({ ...item, weekday: item.weekday || getWeekdayLabel(item.date),
+      colorKey: item.colorKey || pickScheduleColorKey(item.startTime) }));
+  return {
+    ...(plan ?? { id: "week:" + ownerId + ":" + weekStart, ownerType, ownerId, weekStart, updatedAt: instances[0].updatedAt }),
+    items: sortScheduleItems([...saved, ...instances]),
+  };
+}
+
 export function loadCalendarWeekPlan(
-  ownerType: CalendarOwnerType,
-  ownerId: string,
-  weekStart: string,
+  ownerType: CalendarOwnerType, ownerId: string, weekStart: string,
 ): CalendarWeekPlan | null {
   const store = loadStore();
-  const plan = store.plans.find(
-    entry => entry.ownerType === ownerType && entry.ownerId === ownerId && entry.weekStart === weekStart,
-  );
-  if (!plan) return null;
-  return {
-    ...plan,
-    items: sortScheduleItems((plan.items || [])
-      .filter(item => isCalendarTimeRangeAllowed(item.startTime, item.endTime))
-      .map(item => ({
-        ...item,
-        weekday: item.weekday || getWeekdayLabel(item.date),
-        colorKey: item.colorKey || pickScheduleColorKey(item.startTime),
-      }))),
-  };
+  const rules = ownerType === "character" ? store.routines?.filter(r => r.ownerId === ownerId) ?? [] : [];
+  return readWeek(store, ownerType, ownerId, weekStart, rules);
 }
 
+/** Only expand the finite range displayed by the calendar. Other callers retain all saved weeks. */
 export function loadOwnerCalendarPlans(
-  ownerType: CalendarOwnerType,
-  ownerId: string,
+  ownerType: CalendarOwnerType, ownerId: string, range?: { from: Date; to: Date },
 ): CalendarWeekPlan[] {
   const store = loadStore();
-  return store.plans
-    .filter(entry => entry.ownerType === ownerType && entry.ownerId === ownerId)
-    .map(entry => ({
-      ...entry,
-      items: sortScheduleItems((entry.items || []).filter(item => isCalendarTimeRangeAllowed(item.startTime, item.endTime))),
-    }))
-    .sort((a, b) => a.weekStart.localeCompare(b.weekStart));
+  const starts = new Set(store.plans.filter(p => p.ownerType === ownerType && p.ownerId === ownerId).map(p => p.weekStart));
+  const rules = ownerType === "character" ? store.routines?.filter(r => r.ownerId === ownerId) ?? [] : [];
+  if (rules.length) {
+    const cursor = parseIsoDate(getWeekStartIso(range?.from ?? new Date()));
+    const end = range?.to ?? new Date();
+    for (; cursor <= end; cursor.setDate(cursor.getDate() + 7)) starts.add(formatIsoDate(cursor));
+  }
+  return [...starts].sort().map(start => readWeek(store, ownerType, ownerId, start, rules))
+    .filter((plan): plan is CalendarWeekPlan => !!plan);
 }
 
-export function saveCalendarWeekPlan(plan: CalendarWeekPlan): CalendarWeekPlan {
-  const store = loadStore();
-  const normalized: CalendarWeekPlan = {
-    ...plan,
-    updatedAt: new Date().toISOString(),
-    items: sortScheduleItems(plan.items.map(item => ({
-      ...item,
-      weekday: item.weekday || getWeekdayLabel(item.date),
-      colorKey: item.colorKey || pickScheduleColorKey(item.startTime),
-    }))),
-  };
-  const nextPlans = store.plans.filter(
-    entry => !(entry.ownerType === plan.ownerType && entry.ownerId === plan.ownerId && entry.weekStart === plan.weekStart),
-  );
-  nextPlans.push(normalized);
-  saveStore({ plans: nextPlans });
-  return normalized;
+function writableWeek(store: PersistedCalendarStore, ownerType: CalendarOwnerType, ownerId: string, weekStart: string) {
+  let plan = storedWeek(store, ownerType, ownerId, weekStart);
+  const now = new Date().toISOString();
+  if (!plan) {
+    plan = { id: "calendar_week_" + crypto.randomUUID(), ownerType, ownerId, weekStart, items: [], updatedAt: now };
+    store.plans.push(plan);
+  }
+  plan.updatedAt = now;
+  return plan;
 }
 
 export function replaceCalendarWeekItems(
-  ownerType: CalendarOwnerType,
-  ownerId: string,
-  weekStart: string,
-  items: CalendarScheduleItem[],
+  ownerType: CalendarOwnerType, ownerId: string, weekStart: string, items: CalendarScheduleItem[],
 ): CalendarWeekPlan {
-  const existing = loadCalendarWeekPlan(ownerType, ownerId, weekStart);
-  const plan: CalendarWeekPlan = {
-    id: existing?.id ?? `calendar_week_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-    ownerType,
-    ownerId,
-    weekStart,
-    items,
-    updatedAt: new Date().toISOString(),
-  };
-  return saveCalendarWeekPlan(plan);
+  const store = loadStore();
+  const plan = writableWeek(store, ownerType, ownerId, weekStart);
+  // Projected occurrences must never become ordinary, permanently stored copies.
+  plan.items = sortScheduleItems(items.filter(item => item.source !== "routine"));
+  saveStore(store);
+  return loadCalendarWeekPlan(ownerType, ownerId, weekStart)!;
+}
+
+function reserveReleasedSlot(plan: CalendarWeekPlan, item: CalendarScheduleItem) {
+  if (item.source !== "appointment" && item.source !== "generated") return;
+  const { date, startTime, endTime } = item;
+  const slots = plan.released ??= [];
+  if (!slots.some(s => s.date === date && s.startTime === startTime && s.endTime === endTime))
+    slots.push({ date, startTime, endTime });
+}
+
+function skipOccurrence(store: PersistedCalendarStore, ownerId: string, itemId: string) {
+  const date = originalRoutineDate(itemId);
+  if (!date) return;
+  const original = writableWeek(store, "character", ownerId, getWeekStartIso(parseIsoDate(date)));
+  original.skipped = [...new Set([...(original.skipped ?? []), itemId])];
 }
 
 export function upsertCalendarScheduleItem(
@@ -177,8 +219,21 @@ export function upsertCalendarScheduleItem(
   weekStart: string,
   item: Omit<CalendarScheduleItem, "id" | "weekday" | "colorKey" | "createdAt" | "updatedAt"> & Partial<Pick<CalendarScheduleItem, "id" | "weekday" | "colorKey" | "createdAt" | "updatedAt">>,
 ): CalendarWeekPlan {
-  const plan = loadCalendarWeekPlan(ownerType, ownerId, weekStart);
-  const existingItems = plan?.items ?? [];
+  const store = loadStore();
+  const plan = writableWeek(store, ownerType, ownerId, weekStart);
+  if (item.id) {
+    if (ownerType === "character") skipOccurrence(store, ownerId, item.id);
+    // Moving across weeks and suppressing the old occurrence are a single KV write.
+    for (const old of store.plans) {
+      if (old.ownerType === ownerType && old.ownerId === ownerId && old.items.some(i => i.id === item.id)) {
+        const previous = old.items.find(i => i.id === item.id)!;
+        if (previous.date !== item.date || previous.startTime !== item.startTime || previous.endTime !== item.endTime)
+          reserveReleasedSlot(old, previous);
+        old.items = old.items.filter(i => i.id !== item.id);
+        old.updatedAt = plan.updatedAt;
+      }
+    }
+  }
   const now = new Date().toISOString();
   const normalized: CalendarScheduleItem = {
     id: item.id ?? `calendar_item_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
@@ -190,13 +245,13 @@ export function upsertCalendarScheduleItem(
     title: item.title.trim(),
     emoji: sanitizeScheduleEmoji(item.emoji),
     colorKey: item.colorKey || pickScheduleColorKey(item.startTime),
-    source: item.source,
+    source: item.source === "routine" ? "manual" : item.source,
     createdAt: item.createdAt ?? now,
     updatedAt: now,
   };
-  const nextItems = existingItems.filter(entry => entry.id !== normalized.id);
-  nextItems.push(normalized);
-  return replaceCalendarWeekItems(ownerType, ownerId, weekStart, nextItems);
+  plan.items = sortScheduleItems([...plan.items, normalized]);
+  saveStore(store);
+  return loadCalendarWeekPlan(ownerType, ownerId, weekStart)!;
 }
 
 export function deleteCalendarScheduleItem(
@@ -205,16 +260,24 @@ export function deleteCalendarScheduleItem(
   weekStart: string,
   itemId: string,
 ): CalendarWeekPlan {
-  const plan = loadCalendarWeekPlan(ownerType, ownerId, weekStart);
-  return replaceCalendarWeekItems(ownerType, ownerId, weekStart, (plan?.items ?? []).filter(item => item.id !== itemId));
+  const store = loadStore();
+  const plan = writableWeek(store, ownerType, ownerId, weekStart);
+  if (ownerType === "character") skipOccurrence(store, ownerId, itemId);
+  const previous = plan.items.find(item => item.id === itemId);
+  if (previous) reserveReleasedSlot(plan, previous);
+  plan.items = plan.items.filter(item => item.id !== itemId);
+  saveStore(store);
+  return loadCalendarWeekPlan(ownerType, ownerId, weekStart)!;
 }
 
 export function formatCalendarScheduleForPrompt(
   ownerType: CalendarOwnerType,
   ownerId: string,
   weekStart: string,
+  omitGenerated = false,
 ): string {
   const plan = loadCalendarWeekPlan(ownerType, ownerId, weekStart);
+  if (plan && omitGenerated) plan.items = plan.items.filter(item => item.source !== "generated");
   if (!plan || plan.items.length === 0) {
     return "本周暂无明确日程安排。";
   }
@@ -244,6 +307,39 @@ export function formatCalendarScheduleItemForPrompt(item: Pick<CalendarScheduleI
   return `${item.startTime}-${item.endTime} @${item.location || "未定"} ${item.title}`;
 }
 
+/** Private chat reads a single snapshot, including the start of next week on Sundays. */
+export function privateChatSchedule(ownerId: string, now: Date) {
+  const store = loadStore();
+  const rules = store.routines?.filter(r => r.ownerId === ownerId) ?? [];
+  const today = formatIsoDate(now);
+  const minute = now.getHours() * 60 + now.getMinutes();
+  const last = getWeekDates(today)[6];
+  const weeks = new Set([getWeekStartIso(now), getWeekStartIso(parseIsoDate(last))]);
+  const items = [...weeks].flatMap(week =>
+    readWeek(store, "character", ownerId, week, rules)?.items ?? []);
+  const active = items.filter(item => item.date === today &&
+    timeToMinutes(item.startTime) <= minute && minute < timeToMinutes(item.endTime));
+  const future = items.filter(item => item.date <= last &&
+    (item.date > today || (item.date === today && timeToMinutes(item.startTime) > minute)));
+  const clean = (text: string, limit: number) => {
+    const value = text.replace(/[\r\n<>]+/g, " ").trim();
+    return value.length > limit ? value.slice(0, limit) + "…" : value;
+  };
+  const describe = (item: CalendarScheduleItem) => {
+    const place = item.location && item.location !== "无" ? " @" + clean(item.location, 32) : "";
+    return item.startTime + "–" + item.endTime + " " + clean(item.title, 64) + place;
+  };
+  const dated = (item: CalendarScheduleItem) => item.date + " " + item.weekday + " " + describe(item);
+  const important = future.slice(1).filter(i => i.source === "appointment" || i.source === "manual").slice(0, 2);
+  return {
+    current: active.slice(0, 3).map(describe).join("；") || "无",
+    upcoming: [
+      future.length ? "下一项：" + dated(future[0]) : "未来七天内暂无后续安排",
+      ...important.map(item => "近期安排：" + dated(item)),
+    ].join("\n"),
+  };
+}
+
 export function getCurrentCalendarScheduleForPrompt(
   ownerType: CalendarOwnerType,
   ownerId: string,
@@ -267,49 +363,17 @@ export function getCurrentCalendarScheduleForPrompt(
   return activeItems.map(formatCalendarScheduleItemForPrompt).join("；");
 }
 
-/**
- * 重新生成前清掉本周的 AI 生成条目（保留手动条目）。
- * 否则旧的生成结果会经由日程 marker 进入提示词，被模型原样照抄——
- * 导致"重新生成永远一字不差"。返回被移除的条目，供生成失败时恢复。
- */
-export function clearGeneratedWeekItems(
-  ownerType: CalendarOwnerType,
-  ownerId: string,
-  weekStart: string,
-): CalendarScheduleItem[] {
-  const existing = loadCalendarWeekPlan(ownerType, ownerId, weekStart);
-  const items = existing?.items ?? [];
-  const removed = items.filter(item => item.source !== "manual");
-  if (removed.length === 0) return [];
-  replaceCalendarWeekItems(ownerType, ownerId, weekStart, items.filter(item => item.source === "manual"));
-  return removed;
-}
-
-/** 生成失败时，把 clearGeneratedWeekItems 移除的条目加回本周计划。 */
-export function restoreCalendarWeekItems(
-  ownerType: CalendarOwnerType,
-  ownerId: string,
-  weekStart: string,
-  itemsToRestore: CalendarScheduleItem[],
-): void {
-  if (itemsToRestore.length === 0) return;
-  const existing = loadCalendarWeekPlan(ownerType, ownerId, weekStart);
-  replaceCalendarWeekItems(ownerType, ownerId, weekStart, sortScheduleItems([
-    ...(existing?.items ?? []),
-    ...itemsToRestore,
-  ]));
-}
-
 export function buildCalendarScheduleMarker(
   ownerType: CalendarOwnerType,
   ownerId: string,
   weekStart: string,
+  omitGenerated = false,
 ): string {
   const ownerLabel = ownerType === "user" ? "用户" : "角色";
   return [
     `当前查看周起始日期：${weekStart}`,
     `${ownerLabel}本周日程：`,
-    formatCalendarScheduleForPrompt(ownerType, ownerId, weekStart),
+    formatCalendarScheduleForPrompt(ownerType, ownerId, weekStart, omitGenerated),
   ].join("\n");
 }
 
@@ -345,28 +409,41 @@ export function normalizeGeneratedScheduleItems(
   );
 }
 
+export async function calendarStoreCurrent() {
+  // Another tab may have completed the week while this one was asleep.
+  const disk = await kvReadPersisted(STORAGE_KEY);
+  return !disk || disk === kvGet(STORAGE_KEY);
+}
+
 export function cloneWeekPlanWithManualEdits(
   ownerType: CalendarOwnerType,
   ownerId: string,
   weekStart: string,
   generatedItems: CalendarScheduleItem[],
+  markWeekly = true,
 ): CalendarWeekPlan {
-  const existing = loadCalendarWeekPlan(ownerType, ownerId, weekStart);
-  const manualItems = (existing?.items ?? []).filter(item => item.source === "manual");
-  const nextItems = [...generatedItems.filter(item => item.source !== "manual")];
-  for (const item of manualItems) {
-    const collides = nextItems.find(
-      entry =>
-        entry.date === item.date &&
-        entry.startTime === item.startTime &&
-        entry.endTime === item.endTime &&
-        entry.title === item.title,
-    );
-    if (!collides) {
-      nextItems.push(item);
-    }
+  const store = loadStore();
+  const plan = writableWeek(store, ownerType, ownerId, weekStart);
+  const protectedItems = plan.items;
+  // Also reserve the original slots of moved/cancelled routines during regeneration.
+  const rules = ownerType === "character" ? store.routines?.filter(r => r.ownerId === ownerId) ?? [] : [];
+  const existing = [...protectedItems, ...expandRoutines(rules, weekStart)];
+  const occupied = [...existing, ...(plan.released ?? [])];
+  const fresh: CalendarScheduleItem[] = [];
+  const names = new Set(existing.map(i => i.date + ":" + i.title.trim()));
+  for (const item of generatedItems) {
+    const name = item.date + ":" + item.title.trim();
+    if (item.source !== "generated" || names.has(name) || occupied.some(other =>
+      other.date === item.date && other.startTime < item.endTime && item.startTime < other.endTime)) continue;
+    fresh.push(item);
+    occupied.push(item);
+    names.add(name);
   }
-  return replaceCalendarWeekItems(ownerType, ownerId, weekStart, nextItems);
+  if (markWeekly) plan.generatedAt = plan.updatedAt;
+  if (!markWeekly && !fresh.length) return readWeek(store, ownerType, ownerId, weekStart, rules)!;
+  plan.items = sortScheduleItems([...protectedItems, ...fresh]);
+  saveStore(store);
+  return readWeek(store, ownerType, ownerId, weekStart, rules)!;
 }
 
 export function validateScheduleDraft(item: {

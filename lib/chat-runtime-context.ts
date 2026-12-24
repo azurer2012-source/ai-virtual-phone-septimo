@@ -1,11 +1,12 @@
 import type { MacroEngine } from "./macro-engine";
 
 /** Collect only runtime macros actually used by the preset, including nested macros. */
-export function createChatRuntimeContext(timeEnabled: boolean, statusEnabled: boolean) {
+export function createChatRuntimeContext(timeEnabled: boolean, statusEnabled: boolean, scheduleOnly = false) {
     const values = new Map<string, string>();
     return {
         attach(engine: MacroEngine) {
             engine.runtimeMacroResolver = body => {
+                if (scheduleOnly && body !== "currentSchedule" && body !== "当前日程") return undefined;
                 if (body === "statusRegionSection" && statusEnabled) {
                     values.set("当前状态", engine.stateStr || "无（首次对话）");
                     return undefined; // Preserve the configured native/custom output contract.
@@ -30,6 +31,12 @@ export function createChatRuntimeContext(timeEnabled: boolean, statusEnabled: bo
                 values.set(label, timeValues[body]);
                 return `（见本轮实时资料：${label}）`;
             };
+        },
+        scheduleMarker(schedule: { current: string; upcoming: string }) {
+            if (!timeEnabled) return "未提供本轮时间与日程";
+            values.set("currentSchedule", schedule.current);
+            values.set("日程节选（计划不代表已完成）", schedule.upcoming);
+            return "见本轮实时资料中的 currentSchedule 和日程节选。";
         },
         message() {
             if (!values.size) return undefined;

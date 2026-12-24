@@ -476,7 +476,7 @@ async function callLLM(
             messages,
             regexes ?? [],
             { characterName, userName },
-            { appId: "moments", appTags, momentTask },
+            { appId: "moments", appTags, backgroundTask: momentTask },
         );
     } catch (err) {
         if (momentTask && err instanceof ChatEngineError && typeof err.details?.httpStatus === "number") {

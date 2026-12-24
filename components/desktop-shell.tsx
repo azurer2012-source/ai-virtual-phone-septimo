@@ -4,6 +4,7 @@ import { Component, memo, useCallback, useEffect, useInsertionEffect, useLayoutE
 
 import { updateStatusBarTone } from "@/lib/bg-tone";
 import { startDiaryEntryTimerService, stopDiaryEntryTimerService } from "@/lib/diary-entry-timer-service";
+import { startCalendarWeeklyService } from "@/lib/calendar-weekly-service";
 import { startFollowUpService, stopFollowUpService } from "@/lib/follow-up-service";
 import { startMomentsService, stopMomentsService } from "@/lib/moments-engine";
 import { bgTimerCleanup } from "@/lib/bg-timer";
@@ -1777,6 +1778,8 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
     let cancelled = false;
     let servicesStarted = false;
     let cleanupWeixinCloudRealtimeSync: (() => void) | null = null;
+    let stopCalendarWeekly: (() => void) | undefined;
+    let storageReady = false;
 
     void (async () => {
       try {
@@ -1790,6 +1793,7 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
           hydrateDwellingStorage(),
           hydrateCheckPhoneStorage(),
         ]);
+        storageReady = true;
       } catch (err) {
         console.warn("[Desktop] storage hydration error:", err);
       }
@@ -1814,6 +1818,7 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
       startFollowUpService();
       startMomentsService();
       startDiaryEntryTimerService();
+      if (storageReady) stopCalendarWeekly = startCalendarWeeklyService();
       const stopWeixinCloudRealtimeSync = startWeixinCloudRealtimeSync();
       servicesStarted = true;
       cleanupWeixinCloudRealtimeSync = stopWeixinCloudRealtimeSync;
@@ -1828,6 +1833,7 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
     return () => {
       cancelled = true;
       cleanupWeixinCloudRealtimeSync?.();
+      stopCalendarWeekly?.();
       if (servicesStarted) {
         stopFollowUpService();
         stopMomentsService();

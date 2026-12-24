@@ -26,6 +26,7 @@ import { onlineInputs, startChatDiagnostic, type ChatDiagnosticTrace, type Diagn
 import { generateChatCompletion, generateOfflineChatCompletion, flattenCompletionResult, ChatEngineError } from "@/lib/chat-engine";
 import { formatOfflineReplyFailure } from "@/lib/chat-reply-error";
 import { formatOfflineTurnXml as formatOfflineTurnXmlShared, buildOfflinePromptHistory as buildOfflinePromptHistoryShared } from "@/lib/offline-prompt-builder";
+import { queueCalendarSync, onlineLines, offlineLines } from "@/lib/calendar-chat-sync";
 import { getStatusRegionConfig, isCustomStatusRegionActive } from "@/lib/chat-status-region";
 import { CustomStatusFrame } from "@/components/chat/custom-status-frame";
 import { sendBrowserNotification } from "@/lib/browser-notification";
@@ -3131,6 +3132,11 @@ export function ChatRoom({ session, onBack, onDeleted, diagnosticTarget, onDiagn
             await Promise.allSettled(imageReplacementTasks);
             throwIfGenerationStopped(options);
         }
+        if (!session.isGroup) queueCalendarSync(session.contactId, "online:" + session.id, () => {
+            const messages = loadChatMessages(session.id, 24);
+            const lines = onlineLines(messages);
+            return messages.some(m => m.id === lines.at(-1)?.id && m.responseBatchId === responseBatchId) ? lines : [];
+        });
         return { hasVisible: true, stateValues, triggerCall, hasDecline };
     };
 
@@ -4378,6 +4384,8 @@ export function ChatRoom({ session, onBack, onDeleted, diagnosticTarget, onDiagn
                 trace?.linkOutput(saved.id);
                 historyJob.saved?.();
                 setOfflineTurns(prev => [...prev, saved]);
+                if (!session.isGroup) queueCalendarSync(session.contactId, "offline:" + session.id,
+                    () => offlineLines(loadChatOfflineTurns(session.id)));
             } catch (error: any) {
                 diagnosticFailed = true;
                 if (!isCurrentOfflineRun() || isAbortLikeError(error)) return;
@@ -4544,6 +4552,8 @@ export function ChatRoom({ session, onBack, onDeleted, diagnosticTarget, onDiagn
             trace?.linkOutput(saved.id);
             historyJob.saved?.();
             setOfflineTurns([...baseTurns, saved]);
+            if (!session.isGroup) queueCalendarSync(session.contactId, "offline:" + session.id,
+                () => offlineLines(loadChatOfflineTurns(session.id)));
         } catch (error: any) {
             diagnosticFailed = true;
             if (!isCurrentOfflineRun() || isAbortLikeError(error)) return;

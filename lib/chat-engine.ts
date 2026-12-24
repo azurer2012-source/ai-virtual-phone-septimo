@@ -77,7 +77,7 @@ import { formatCustomAppChatDirectivesForPrompt } from "./custom-app-chat-direct
 import { loadAllTracks } from "./music-storage";
 import { getActiveAppTags } from "./content-tag-utils";
 import { isNeteaseConfigured, getUserPlaylists, getPlaylistTracks, checkLoginStatus, loadMusicApiConfig } from "./music-service";
-import { buildCalendarScheduleMarker, getCurrentCalendarScheduleForPrompt } from "./calendar-storage";
+import { buildCalendarScheduleMarker, getCurrentCalendarScheduleForPrompt, privateChatSchedule } from "./calendar-storage";
 import { getWeekStartIso } from "./calendar-utils";
 import { buildCharacterTimeContext } from "./character-time";
 import { getPromptTimestampOptionsForTimeContext } from "./prompt-time";
@@ -88,7 +88,7 @@ function pushRequestApiLog(response: Response, entry: Parameters<typeof pushApiL
     if (pushApiLog(entry)) markDiagnosticResponseCaptured(response);
 }
 import { stripStateAndInnerForPrompt } from "./prompt-sanitizer";
-import { getInternalCapability, getInternalCapabilitySubToolDefinitions } from "./internal-capability-storage";
+import { CALENDAR_MANAGEMENT_CAPABILITY_ID, getInternalCapability, getInternalCapabilitySubToolDefinitions } from "./internal-capability-storage";
 import { isMediaStoreRef, loadMediaBlob } from "./media-cache-storage";
 import {
     DEFAULT_CHAT_BILINGUAL_PROMPT,
@@ -973,7 +973,7 @@ export async function sendLLMRequest(
         followUpCount?: number;
         debugSessionId?: string;
         trace?: ChatDiagnosticTrace;
-        momentTask?: { requestId?: string };
+        backgroundTask?: { requestId?: string };
         signal?: AbortSignal;
     },
 ): Promise<string> {
@@ -1013,7 +1013,7 @@ export async function sendLLMRequest(
     const detachExternalAbort = attachExternalAbort(llmAbort, options?.signal);
 
     try {
-        if (options?.momentTask) options.momentTask.requestId = promptSnapshot.id;
+        if (options?.backgroundTask) options.backgroundTask.requestId = promptSnapshot.id;
         const response = await fetchLlmPayload(request, { signal: llmAbort.signal, diagnosticSessionId: options?.debugSessionId, trace: options?.trace, promptSnapshotId: promptSnapshot.id });
 
         if (!response.ok) {
@@ -1060,7 +1060,7 @@ export async function sendLLMRequest(
         pushRequestApiLog(response, {
             characterName: meta?.characterName,
             ...apiLogChannelFor(options),
-            diagnosticRequestId: diagnosticRequestId(response) ?? options?.momentTask?.requestId,
+            diagnosticRequestId: diagnosticRequestId(response) ?? options?.backgroundTask?.requestId,
             model: config.defaultModel,
             messages: sanitizedMessages,
             rawResponse: rawOutput,
@@ -1588,10 +1588,15 @@ export type NativeChatToolBundle = {
 };
 
 type NativeChatToolBuildOptions = {
+    pinCalendar?: boolean;
     actorNames?: string[];
     characterName?: string;
     userName?: string;
 };
+
+function isCalendarPackage(tool: EnabledTool) {
+    return tool.source === "internal" && tool.sourceId === CALENDAR_MANAGEMENT_CAPABILITY_ID;
+}
 
 function stableToolHash(value: string): string {
     let hash = 0;
@@ -1775,6 +1780,7 @@ export function buildNativeChatTools(enabledTools: EnabledTool[], expandedSource
             const sourceKey = nativeToolSourceKey(tool);
             registerTool(tool.name, tool.description, tool.parameterSchema || "{}", sourceKey, tool.usageGuide);
         } else {
+            if (options?.pinCalendar && isCalendarPackage(tool)) continue;
             if (tool.source !== "mcp_server" || !isOmbreToolset(tool.mcpTools || [])) registerLoader(tool);
         }
     }
@@ -1782,7 +1788,8 @@ export function buildNativeChatTools(enabledTools: EnabledTool[], expandedSource
     for (const tool of enabledTools) {
         const sourceKey = nativeToolSourceKey(tool);
         const isOmbre = tool.source === "mcp_server" && isOmbreToolset(tool.mcpTools || []);
-        if (isNativeSingleTool(tool) || (!expanded.has(sourceKey) && !isOmbre)) continue;
+        const pinned = isOmbre || (options?.pinCalendar && isCalendarPackage(tool));
+        if (isNativeSingleTool(tool) || (!expanded.has(sourceKey) && !pinned)) continue;
 
         if (tool.source === "rest_package") {
             for (const restTool of tool.restTools || []) {
@@ -1986,8 +1993,10 @@ export async function buildChatPromptMessages(
 
     const longTermMemories = memResults ? formatLongTermMemories(memResults) : "";
     const coreMemories = coreResults ? formatCoreMemories(coreResults) : "";
-    const scheduleSummary = buildCalendarScheduleMarker("character", character.id, getWeekStartIso(now));
-    const currentSchedule = getCurrentCalendarScheduleForPrompt("character", character.id, now);
+    const privateSchedule = resolvedAppId === "chat" && !session.isGroup && !promptProfile
+        ? privateChatSchedule(character.id, now) : undefined;
+    const scheduleSummary = privateSchedule ? undefined : buildCalendarScheduleMarker("character", character.id, getWeekStartIso(now));
+    const currentSchedule = privateSchedule?.current ?? getCurrentCalendarScheduleForPrompt("character", character.id, now);
     const musicOnlineHint = isNeteaseConfigured() ? "- 你可以推荐任何歌曲，系统会在线搜索并播放。不局限于用户本地音乐库。\n" : "\n";
     const pluginPrompt = await runChatPluginTransform("prompt.system", {
         sessionId: session.id,
@@ -2021,6 +2030,7 @@ export async function buildChatPromptMessages(
         appId: resolvedAppId,
         appTags: effectiveAppTags,
         initialStateValues: getLatestCharacterStateValues(character.id),
+        privateSchedule,
         separateRuntimeContext: resolvedAppId === "chat" && !session.isGroup && session.separateRuntimeContext === true,
         runtimeTimeEnabled: session.runtimeTimeEnabled !== false,
         followUpCount: options?.followUpCount,
@@ -2303,7 +2313,7 @@ export async function generateOfflineChatCompletion(
     // 不重发完整 llmMessages：长对话下 token/延迟成本高，且摘要本来就只针对本轮关键事件。
     // 会话里关了「摘要自动补提」就不再多发这一次请求：漏了就漏了，只调一次 API
     const MAX_SUMMARY_RETRY = session.offlineSummaryRetry === false ? 0 : 2;
-    const lastUserMessage = [...llmMessages].reverse().find(m => m.role === "user");
+    const lastUserMessage = [...llmMessages].reverse().find(m => m.role === "user" && m._debugMeta?.marker !== "本轮实时资料");
     for (let attempt = 0; attempt < MAX_SUMMARY_RETRY; attempt += 1) {
         if (parsed.summary.trim()) break;
         if (!parsed.content.trim() && !rawOutput.trim()) break; // 连正文都没有，补提没有意义
@@ -2357,13 +2367,17 @@ async function generateNativeChatCompletion(
 ): Promise<ChatCompletionResult> {
     const { session, llmMessages, character, config, preset, regexes, userIdentity, options, callbacks, bailoutRef } = params;
     const enabledTools = getEnabledTools(options?.appId ?? "chat");
+    const pinCalendar = (options?.appId ?? "chat") === "chat" && !session.isGroup && !options?.promptProfile;
+    // Already visible calendar actions must not consume an expansion slot or evict another package.
+    const expandableTools = pinCalendar ? enabledTools.filter(tool => !isCalendarPackage(tool)) : enabledTools;
     const requestAppTags = mergeAppTags(options?.appTags, options?.promptProfile?.appTags, options?.appId ?? "chat");
     const persistedSession = loadChatSessions().find(item => item.id === session.id);
     let expandedSourceIds = normalizeNativeExpandedToolSourceIds(
         persistedSession?.nativeExpandedToolSourceIds || session.nativeExpandedToolSourceIds,
-        enabledTools,
+        expandableTools,
     );
     const nativeToolBuildOptions = {
+        pinCalendar,
         characterName: character.name,
         userName: userIdentity?.name ?? "用户",
     };
@@ -2372,7 +2386,7 @@ async function generateNativeChatCompletion(
     const parts: ChatCompletionPart[] = [];
     const meta = { characterName: character.name, userName: userIdentity?.name };
     const actionContext = { characterId: session.contactId, sessionId: session.id, sourceEngine: "chat" as const, signal: options?.signal };
-    const expandableSourceKeys = new Set(enabledTools.filter(tool => !isNativeSingleTool(tool)).map(nativeToolSourceKey));
+    const expandableSourceKeys = new Set(expandableTools.filter(tool => !isNativeSingleTool(tool)).map(nativeToolSourceKey));
 
     const maxToolRounds = getMaxToolRounds();
     const onlineThinkingEnabled = preset?.online_thinking_enabled === true;
@@ -2605,7 +2619,7 @@ async function generateNativeChatCompletion(
         }
 
         if (expandedChanged) {
-            expandedSourceIds = normalizeNativeExpandedToolSourceIds(expandedSourceIds, enabledTools);
+            expandedSourceIds = normalizeNativeExpandedToolSourceIds(expandedSourceIds, expandableTools);
             persistNativeExpandedToolSourceIds(session.id, expandedSourceIds);
             nativeBundle = buildNativeChatTools(enabledTools, expandedSourceIds, nativeToolBuildOptions);
         }
@@ -3283,11 +3297,13 @@ export async function previewPromptRequestSnapshot(
 
     if (nativeToolProtocolForConfig(config) && enabledTools.length > 0) {
         const persistedSession = loadChatSessions().find(item => item.id === session.id);
+        const pinCalendar = (options?.appId ?? "chat") === "chat" && !session.isGroup && !options?.promptProfile;
         const expandedSourceIds = normalizeNativeExpandedToolSourceIds(
             persistedSession?.nativeExpandedToolSourceIds || session.nativeExpandedToolSourceIds,
-            enabledTools,
+            pinCalendar ? enabledTools.filter(tool => !isCalendarPackage(tool)) : enabledTools,
         );
         const nativeBundle = buildNativeChatTools(enabledTools, expandedSourceIds, {
+            pinCalendar,
             characterName: character.name,
             userName: userIdentity?.name ?? "用户",
         });

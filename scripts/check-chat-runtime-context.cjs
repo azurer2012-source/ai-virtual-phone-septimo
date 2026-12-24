@@ -32,6 +32,23 @@ const base = {
     timeContext: { timeContext: '现在10:00', systemTimeZone: 'UTC', characterTime: '10:00' }, currentSchedule: '阅读',
 };
 const old = assemblePromptPayload(base);
+const privateSchedule = { current: '日程甲', upcoming: '日程乙' };
+const marker = { ...prompt('calendarSchedule', ''), marker: true };
+const render = (prompts, options = {}) => assemblePromptPayload({
+    ...base, privateSchedule, scheduleSummary: '完整周历', preset: { prompts }, ...options,
+});
+const currentOnly = render(base.preset.prompts);
+assert.match(currentOnly.at(-1).content, /日程甲/);
+assert.doesNotMatch(JSON.stringify(currentOnly), /日程乙|完整周历/);
+assert.ok(currentOnly.some(m => m.role === 'system' && m.content.includes('现在10:00')));
+const markerOnly = render([marker]);
+assert.match(markerOnly.at(-1).content, /日程甲[\s\S]*日程乙/);
+assert.doesNotMatch(JSON.stringify(markerOnly), /完整周历/);
+assert.doesNotMatch(JSON.stringify(render([{ ...marker, enabled: false }])), /日程甲|日程乙|完整周历|chat_runtime_context/);
+assert.doesNotMatch(JSON.stringify(render([marker, ...base.preset.prompts],
+    { separateRuntimeContext: true, runtimeTimeEnabled: false })), /日程甲|日程乙|完整周历|现在10:00/);
+assert.match(JSON.stringify(render([marker], { appId: 'calendar' })), /完整周历/);
+assert.match(JSON.stringify(render([marker], { appId: 'moments' })), /完整周历/);
 assert.ok(old.some(m => m.role === 'system' && m.content.includes('现在10:00')));
 const first = assemblePromptPayload({ ...base, separateRuntimeContext: true });
 const next = assemblePromptPayload({ ...base, separateRuntimeContext: true, initialStateValues: [{ name: '好感度', value: 81 }], timeContext: { ...base.timeContext, timeContext: '现在10:01' }, currentSchedule: '散步' });

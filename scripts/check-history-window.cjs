@@ -15,11 +15,11 @@ opusOnlineEnd: "a", opusOfflineEnd: "a", prompts: [
 };
 let seq = 0;
 const history = n => Array.from({ length: n }, (_, i) => ({ id: 'h' + i, role: i % 2 ? 'assistant' : 'user', content: "item" + i, createdAt: "2026-12-14T11:00:00.000Z" }));
-function prepare(h, offline = false, events = false) {
+function prepare(h, offline = false, events = false, fields = {}) {
     const items = h.map((_, historyIndex) => ({ kind: "history", historyIndex, timestamp: h[historyIndex].createdAt }));
     if (events) items.splice(2, 0, { kind: "event", text: "event", sourceTag: "recent_chat", timestamp: h[0].createdAt });
     const llm = assemblePromptPayload({
-preset, history: h, character: { name: "Actor", id: "c" }, regexes: [], worldBooks: [],
+preset, history: h, character: { name: "Actor", id: "c" }, regexes: [], worldBooks: [], ...fields,
         appTags: offline ? ["chat", "offline"] : ["chat"], timeAware: true, unifiedRecentItems: items, nativeToolHistory: true
 });
     return toLlmRequestMessages(llm);
@@ -33,13 +33,58 @@ provider: "OpenRouter", defaultModel: "anthropic/claude-opus-5.5", apiKey: "test
 };
     const pool = h.map((m, msgIdx) => ({ tokens: 1, kind: "history", msgIdx }));
     const base = Math.max(0, h.length - 5), start = chooseStart(d, pool, h, base);
-    const raw = prepare(h.slice(base), opts.offline, opts.events);
-    if (start !== base) { d.alternative = prepare(h.slice(start), opts.offline, opts.events); d.original = structuredClone(raw) }
-    const send = (messages = raw, config = cfg) => buildProviderRequest(config, preset, messages, { stream: true });
+    const raw = prepare(h.slice(base), opts.offline, opts.events, opts.fields);
+    if (start !== base) { d.alternative = prepare(h.slice(start), opts.offline, opts.events, opts.fields); d.original = structuredClone(raw) }
+    const send = (messages = raw, config = cfg) => buildProviderRequest(config, preset, messages, { stream: true, tools: opts.tools });
     const plain = () => send(raw, { ...cfg, historyDraft: undefined });
     return { d, cfg, send, plain, raw, save: () => job.saved?.(), start };
 }
 const marks = req => req.body.messages.flatMap(m => Array.isArray(m.content) ? m.content.filter(p => p.cache_control).map(p => p.text) : []);
+function checkCalendarIsolation() {
+    const { buildNativeChatTools } = require('../lib/chat-engine.ts');
+    const calendar = { source: 'internal', sourceId: 'calendar_management', name: '日历管理', description: '日历' };
+    const bundle = ids => buildNativeChatTools([calendar], ids, { pinCalendar: true });
+    const tools = bundle([]).definitions;
+    assert.equal(tools.length, 4);
+    assert.deepEqual(tools, bundle(['internal:calendar_management']).definitions);
+    assert.equal(bundle([]).loaderMap.size, 0);
+    assert.equal(buildNativeChatTools([], [], { pinCalendar: true }).definitions.length, 0);
+    assert.equal(buildNativeChatTools([calendar], [], { actorNames: ['角色'] }).loaderMap.size, 1);
+    const [anchor, historyBlock] = preset.prompts;
+    const marker = { ...historyBlock, identifier: 'calendarSchedule', name: '日程' };
+    const macro = { ...anchor, identifier: 'activity', content: '{{当前日程}} {{currentSchedule}}' };
+    const originalPrompts = preset.prompts;
+    for (const offline of [false, true]) for (const separateRuntimeContext of [false, true]) {
+        for (const [index, prompts] of [
+            [marker, macro, anchor, historyBlock], [anchor, marker, macro, historyBlock], [anchor, historyBlock, marker, macro],
+        ].entries()) {
+            preset.prompts = prompts;
+            const scope = 'calendar-' + [offline, separateRuntimeContext, index].join('-');
+            const send = (n, current, upcoming) => {
+                const x = make(scope, history(n), { offline, tools: offline ? undefined : tools,
+                    fields: { separateRuntimeContext, privateSchedule: { current, upcoming } } });
+                const req = x.send();
+                assert.equal(marks(req).length, 2, req.opusStatus);
+                assert.ok(!x.d.failed);
+                const messages = req.body.messages;
+                const tail = messages.at(-1).content;
+                assert.ok(tail.includes(upcoming) && tail.includes(current));
+                assert.equal(tail.split(current).length, 2);
+                const end = messages.findLastIndex(m => Array.isArray(m.content) && m.content.some(p => p.cache_control));
+                const prefix = JSON.stringify([req.body.tools, req.body.reasoning, messages.slice(0, end + 1)]);
+                assert.ok(!prefix.includes(current) && !prefix.includes(upcoming));
+                x.save();
+                return prefix;
+            };
+            const first = send(5, 'ACTIVITY_1', 'PLAN_1');
+            assert.equal(send(6, 'ACTIVITY_2', 'PLAN_2'), first);
+            assert.equal(send(7, 'NO_ACTIVE', 'NO_PLANS'), first);
+        }
+    }
+    preset.prompts = originalPrompts;
+    console.log('PASS calendar changes preserve complete A/B prefixes, stable calendar tools, online/offline and both runtime modes');
+}
+checkCalendarIsolation();
 // Only consecutive warm main requests count toward the rewrite guard.
 function checkRewriteExpiry() {
     const { recordOpus } = require('../lib/cache-diagnostics.ts');
