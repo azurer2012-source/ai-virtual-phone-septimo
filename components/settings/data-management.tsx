@@ -488,16 +488,16 @@ export function DataManagement({ onNotice }: DataManagementProps) {
     return `已导出 ${manifest.modules.length} 个模块，ZIP ${formatBytes(blob.size)}${note}。${warnNote}`;
   }, false); // Export is read-only. Do not rescan IndexedDB while iOS reads the ZIP.
 
-  const saveDirect = async (separate = false) => {
+  const saveDirect = async () => {
     if (direct.current) return direct.current.abort();
     if (!pendingExport || pendingExport.blob instanceof Blob || exportSaving || preparingParts) return;
     const { blob, manifest, readyAt } = pendingExport;
-    const trace = startBackupTask(separate ? "新窗口直存" : "整包直存", blob.size, readyAt);
+    const trace = startBackupTask("整包直存", blob.size, readyAt);
     direct.current = new AbortController();
     setExportSaving(true);
     setShareStatus("正在传输完整 ZIP，请保持页面打开。");
     try {
-      await downloadZipDirect(blob, backupFilename(manifest), direct.current.signal, separate);
+      await downloadZipDirect(blob, backupFilename(manifest), direct.current.signal);
       trace.complete();
       setShareStatus("已传给浏览器，请在“文件”中核对 ZIP 大小。找不到文件时可尝试其他保存方式。");
     } catch (error) {
@@ -509,9 +509,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
         setShareStatus("传输超时，请先核对“文件”，也可改用其他保存方式。");
       } else {
         trace.fail(error);
-        setShareStatus(separate
-          ? "新窗口不可用。可选直接下载，预览后可能需重开 Float。"
-          : "整包直存暂不可用，可尝试其他保存方式。");
+        setShareStatus("整包直存暂不可用，可尝试其他保存方式。");
       }
     } finally {
       direct.current = null;
@@ -1133,10 +1131,6 @@ export function DataManagement({ onNotice }: DataManagementProps) {
               {!(pendingExport.blob instanceof Blob) && !pendingExport.parts.length &&
                 <button type="button" className="ui-btn ui-btn-outline" onClick={() => void saveDirect()} disabled={(exportSaving && !direct.current) || preparingParts}>
                   <Download size={16} /> {direct.current ? "停止传输" : "直接下载完整 ZIP（实验）"}
-                </button>}
-              {!(pendingExport.blob instanceof Blob) && !pendingExport.parts.length && !direct.current &&
-                <button type="button" className="ui-btn ui-btn-outline" onClick={() => void saveDirect(true)} disabled={exportSaving || preparingParts}>
-                  在新窗口下载 ZIP（实验）
                 </button>}
               {!(pendingExport.blob instanceof Blob) && pendingExport.blob.size > PART_BYTES && !pendingExport.parts.length &&
                 <button type="button" className="ui-btn ui-btn-outline" onClick={() => void prepareParts()} disabled={exportSaving || preparingParts}>
