@@ -401,7 +401,7 @@ export type BackupTask = {
     id: string;
     at: number;
     environment: string;
-    stage: "打包" | "准备分卷" | "创建文件" | "检查分享支持" | "系统分享" | "浏览器下载" | "整包直存";
+    stage: "打包" | "准备分卷" | "创建文件" | "检查分享支持" | "系统分享" | "浏览器下载" | "整包直存" | "新窗口直存";
     state: "running" | "returned" | "failed" | "timeout" | "aborted";
     bytes?: number;
     part?: number;
