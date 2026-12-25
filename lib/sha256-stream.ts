@@ -23,7 +23,7 @@ function rotr(value: number, bits: number): number {
   return (value >>> bits) | (value << (32 - bits));
 }
 
-class IncrementalSha256 {
+export class IncrementalSha256 {
   private readonly state = new Uint32Array(INITIAL);
   private readonly block = new Uint8Array(64);
   private readonly words = new Uint32Array(64);

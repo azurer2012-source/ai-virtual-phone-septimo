@@ -18,7 +18,9 @@ export function isIOSBrowser(): boolean {
 export async function downloadFile(blob: Blob, filename: string, options: DownloadFileOptions = {}): Promise<void> {
     const shouldUseNativeShare = options.nativeShareOnly || (!options.disableNativeShare && isIOSBrowser());
     if (shouldUseNativeShare) {
-        const file = new File([blob], filename, { type: blob.type || "application/octet-stream" });
+        const file = blob instanceof File && blob.name === filename
+            ? blob
+            : new File([blob], filename, { type: blob.type || "application/octet-stream" });
         options.onShareStage?.("检查分享支持");
         const canNativeShare = typeof navigator !== "undefined"
             && typeof navigator.share === "function"

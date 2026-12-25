@@ -1,6 +1,6 @@
 import JSZip from "jszip";
-import { downloadFile, type DownloadFileOptions } from "../download-utils";
-import { sha256BlobHex } from "../sha256-stream";
+import { downloadFile, isIOSBrowser, type DownloadFileOptions } from "../download-utils";
+import { IncrementalSha256, sha256BlobHex } from "../sha256-stream";
 import { CLOUD_CREDENTIAL_KV_KEYS, DATA_MODULES } from "./modules";
 import { clearSource, exportSource, importSource, inspectSource } from "./idb";
 import { createMediaCollector, estimateValueBytes, utf8Bytes, type MediaCollector, type MediaResolver } from "./serializers";
@@ -326,7 +326,7 @@ async function buildEnvelope(moduleIds?: DataModuleId[], options: BackupOptions 
  *    否则所有模块的 JSON 会一直堆在堆里直到 generateAsync；
  *  - 媒体每模块写完即从 collector 里松手（zip 自己持有引用），不攒到最后。
  */
-export async function createBackupBlob(moduleIds?: DataModuleId[], options: BackupOptions = {}): Promise<{ blob: Blob; manifest: BackupManifest; warnings: string[] }> {
+export async function createBackupBlob(moduleIds?: DataModuleId[], options: BackupOptions = {}) {
   const zip = new JSZip();
   const selectedModules = getSelectedModules(moduleIds);
   const warnings: string[] = [];
@@ -406,7 +406,7 @@ export async function createBackupBlob(moduleIds?: DataModuleId[], options: Back
   };
   zip.file("manifest.json", JSON.stringify(manifest, null, 2));
 
-  const blob = await generateZipBlob(zip);
+  const blob = isIOSBrowser() ? await collectZipBytes(zip) : await generateZipBlob(zip);
   return { blob, manifest, warnings };
 }
 
@@ -418,7 +418,7 @@ const ZIP_FLUSH_BYTES = 8 * 1024 * 1024;
  * 一片，几百 MB 的备份到这一步仍可能被系统杀页——前面省下来的全白省。改成边压边把
  * 分片封进 Blob（浏览器通常落盘），堆里任何时刻只留最后不到 8MB。
  */
-function generateZipBlob(zip: JSZip, storeOnly = false): Promise<Blob> {
+function generateZipBlob(zip: JSZip): Promise<Blob> {
   return new Promise((resolve, reject) => {
     const parts: Blob[] = [];
     // Cast 同 serializers.bytesToBlob：TS 5.7 把 Uint8Array 标成 <ArrayBufferLike>，
@@ -434,7 +434,7 @@ function generateZipBlob(zip: JSZip, storeOnly = false): Promise<Blob> {
     };
 
     try {
-      zip.generateInternalStream({ type: "uint8array", compression: storeOnly ? "STORE" : "DEFLATE", streamFiles: storeOnly })
+      zip.generateInternalStream({ type: "uint8array", compression: "DEFLATE" })
         .on("data", (chunk: Uint8Array) => {
           pending.push(chunk as unknown as BlobPart);
           pendingBytes += chunk.length;
@@ -484,24 +484,96 @@ export async function readBackupBlob(blob: Blob): Promise<BackupEnvelope> {
 export const PART_BYTES = 48 * 1024 * 1024;
 const PART_ENTRY = /^float-v1-([a-f0-9]{64})-(\d+)-(\d+)\.part$/;
 
-export async function createBackupParts(blob: Blob): Promise<Blob[]> {
-  const count = Math.ceil(blob.size / PART_BYTES);
+// iOS: keep the compressor's typed bytes until the save dialog closes. A File
+// is created directly from them on each tap. Never read a failed File back.
+export type ZipBytes = { chunks: Uint8Array<ArrayBuffer>[]; size: number };
+type ZipSource = ZipBytes & { digest: string };
+export type BackupOutput = Blob | ZipBytes;
+
+export function collectZipBytes(zip: JSZip): Promise<ZipSource> {
+  return new Promise((resolve, reject) => {
+    const chunks: ZipBytes["chunks"] = [];
+    const hash = new IncrementalSha256();
+    let size = 0;
+    // Coalesce at volume boundaries. JSZip STORE can reuse these buffers via
+    // subarray views instead of retaining a second copy of the whole backup.
+    let pending: Uint8Array[] = [];
+    let length = 0;
+    function flush() {
+      if (!length) return;
+      const block = new Uint8Array(length);
+      let offset = 0;
+      for (const data of pending) {
+        block.set(data, offset);
+        offset += data.length;
+      }
+      chunks.push(block);
+      pending = [];
+      length = 0;
+    }
+    const stream = zip.generateInternalStream({ type: "uint8array", compression: "DEFLATE", streamFiles: true });
+    stream.on("data", chunk => {
+        try {
+          size += chunk.length;
+          hash.update(chunk);
+          for (let start = 0; start < chunk.length;) {
+            const take = Math.min(PART_BYTES - length, chunk.length - start);
+            pending.push(chunk.subarray(start, start + take));
+            start += take;
+            length += take;
+            if (length === PART_BYTES) flush();
+          }
+        } catch (error) {
+          stream.pause();
+          reject(error);
+        }
+      })
+      .on("error", reject)
+      .on("end", () => {
+        try {
+          flush();
+          resolve({ chunks, size, digest: hash.digestHex() });
+        } catch (error) { reject(error); }
+      })
+      .resume();
+  });
+}
+
+export async function createBackupParts(source: ZipSource): Promise<ZipBytes[]> {
+  const count = source.chunks.length;
   if (count < 2) return [];
-  const digest = await sha256BlobHex(blob);
-  const parts: Blob[] = [];
+  const parts: ZipBytes[] = [];
   for (let i = 0; i < count; i++) {
     const zip = new JSZip();
-    const slice = blob.slice(i * PART_BYTES, (i + 1) * PART_BYTES);
-    zip.file(`float-v1-${digest}-${i + 1}-${count}.part`, await slice.arrayBuffer());
-    parts.push(await generateZipBlob(zip, true));
+    zip.file(`float-v1-${source.digest}-${i + 1}-${count}.part`, source.chunks[i]);
+    const part: ZipBytes = { chunks: [], size: 0 };
+    await new Promise<void>((resolve, reject) => {
+      zip.generateInternalStream({ type: "uint8array", compression: "STORE", streamFiles: true })
+        .on("data", chunk => {
+          part.chunks.push(chunk.buffer instanceof ArrayBuffer
+            ? new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength) : chunk.slice());
+          part.size += chunk.length;
+        })
+        .on("error", reject)
+        .on("end", () => resolve())
+        .resume();
+    });
+    parts.push(part);
   }
   return parts;
 }
 
-export async function joinBackupParts(files: Blob[]): Promise<Blob> {
+export type BackupInput = Blob | Uint8Array<ArrayBuffer>;
+
+export async function joinBackupParts(files: Blob[]): Promise<BackupInput> {
   if (files.length === 1) return files[0];
   if (!files.length) throw new Error("请选择备份文件。");
   const chunks: Blob[] = [];
+  // STORE volumes are slightly larger than their payload. Use that bound to
+  // fill a single JSZip input without making or reading another composite Blob.
+  const buffer = isIOSBrowser() ? new Uint8Array(files.reduce((n, f) => n + f.size, 0)) : undefined;
+  const seen = new Set<number>();
+  let size = 0;
   let digest = "";
   for (const file of files) {
     const zip = await JSZip.loadAsync(file);
@@ -512,15 +584,31 @@ export async function joinBackupParts(files: Blob[]): Promise<Blob> {
     const index = Number(match[2]) - 1;
     const count = Number(match[3]);
     if (count !== files.length) throw new Error(`本组共 ${count} 卷，请一次选齐全部分卷。`);
-    if (index < 0 || index >= count || chunks[index]) throw new Error("分卷重复或编号错误，请重新选择。");
-    chunks[index] = await zip.files[names[0]].async("blob");
+    if (index < 0 || index >= count || seen.has(index)) throw new Error("分卷重复或编号错误，请重新选择。");
+    seen.add(index);
+    if (buffer) {
+      const bytes = await zip.files[names[0]].async("uint8array");
+      if (!bytes.length || bytes.length > PART_BYTES || (index < count - 1 && bytes.length !== PART_BYTES)
+        || index * PART_BYTES + bytes.length > buffer.length) throw new Error("分卷校验失败，请重新选择完整文件。");
+      buffer.set(bytes, index * PART_BYTES);
+      size += bytes.length;
+    } else {
+      chunks[index] = await zip.files[names[0]].async("blob");
+    }
+  }
+  if (buffer) {
+    const result = buffer.subarray(0, size);
+    const hash = new IncrementalSha256();
+    hash.update(result);
+    if (hash.digestHex() !== digest) throw new Error("分卷校验失败，请重新保存或选择完整文件。");
+    return result;
   }
   const result = new Blob(chunks, { type: "application/zip" });
   if (await sha256BlobHex(result) !== digest) throw new Error("分卷校验失败，请重新保存或选择完整文件。");
   return result;
 }
 
-export async function readBackupManifest(blob: Blob): Promise<BackupManifest> {
+export async function readBackupManifest(blob: BackupInput): Promise<BackupManifest> {
   const zip = await JSZip.loadAsync(blob);
   if (Object.keys(zip.files).some(name => PART_ENTRY.test(name))) throw new Error("这是分卷备份，请一次选齐全部分卷，无需解压。");
   const manifestFile = zip.file("manifest.json");
@@ -528,17 +616,20 @@ export async function readBackupManifest(blob: Blob): Promise<BackupManifest> {
   return parseManifestFile(manifestFile);
 }
 
-export async function downloadBackupBlob(blob: Blob, manifest: BackupManifest, options: DownloadFileOptions = {}, prefix = ""): Promise<void> {
+export async function downloadBackupBlob(source: BackupOutput, manifest: BackupManifest, options: DownloadFileOptions = {}, prefix = ""): Promise<void> {
   const date = manifest.createdAt.replace(/[:.]/g, "-").slice(0, 19);
+  const filename = `${prefix}ai-phone-backup-${date}.zip`;
+  const blob = source instanceof Blob ? source : new File(source.chunks, filename, { type: "application/zip" });
+  if (blob.size !== source.size) throw new DOMException("Incomplete ZIP", "NotReadableError");
   const zipBlob = blob.type === "application/zip" ? blob : blob.slice(0, blob.size, "application/zip");
   // Plain .zip extension so iOS Safari's file picker recognizes the type and
   // lets the user select it for import (a custom .aiphone extension is greyed
   // out on iOS, which has no UTI for it). The backup is validated by the
   // manifest's format/version on import, not by the file extension.
-  await downloadFile(zipBlob, `${prefix}ai-phone-backup-${date}.zip`, options);
+  await downloadFile(zipBlob, filename, options);
 }
 
-export async function importBackupBlob(blob: Blob, moduleIds?: DataModuleId[], options: ImportOptions = {}): Promise<ImportResult> {
+export async function importBackupBlob(blob: BackupInput, moduleIds?: DataModuleId[], options: ImportOptions = {}): Promise<ImportResult> {
   const zip = await JSZip.loadAsync(blob);
   const manifestFile = zip.file("manifest.json");
   if (!manifestFile) throw new Error("备份文件缺少 manifest.json");

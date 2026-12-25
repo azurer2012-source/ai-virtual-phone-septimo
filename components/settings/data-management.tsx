@@ -44,6 +44,8 @@ import {
   createBackupBlob,
   createBackupParts,
   PART_BYTES,
+  type ZipBytes,
+  type BackupInput,
   joinBackupParts,
   downloadBackupBlob,
   formatBytes,
@@ -68,13 +70,13 @@ import { startBackupTask } from "@/lib/backup-diagnostics";
 import type { BackupManifest, DataModuleId, DataSnapshot, ImportResult, ModuleStats } from "@/lib/data-management/types";
 
 type PendingImport = {
-  file: Blob;
+  file: BackupInput;
   manifest: BackupManifest;
 };
 
 type PendingExport = {
-  blob: Blob;
-  parts: Blob[];
+  blob: Awaited<ReturnType<typeof createBackupBlob>>["blob"];
+  parts: ZipBytes[];
   readyAt: number;
   manifest: BackupManifest;
 };
@@ -483,7 +485,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
   }, false); // Export is read-only. Do not rescan IndexedDB while iOS reads the ZIP.
 
   const prepareParts = async () => {
-    if (!pendingExport || exportSaving || preparingParts) return;
+    if (!pendingExport || pendingExport.blob instanceof Blob || exportSaving || preparingParts) return;
     const trace = startBackupTask("准备分卷", pendingExport.blob.size);
     setPreparingParts(true);
     setShareStatus("");
@@ -1093,7 +1095,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
                     ? <><Share2 size={16} /> {pendingExport.parts.length ? "改存完整 ZIP（单文件）" : "分享/保存文件"}</>
                     : <><Download size={16} /> 下载备份文件</>}
               </button>
-              {isIOSBrowser() && pendingExport.blob.size > PART_BYTES && !pendingExport.parts.length &&
+              {!(pendingExport.blob instanceof Blob) && pendingExport.blob.size > PART_BYTES && !pendingExport.parts.length &&
                 <button type="button" className="ui-btn ui-btn-outline" onClick={() => void prepareParts()} disabled={exportSaving || preparingParts}>
                   {preparingParts ? "准备分卷中…" : "无法保存？改用分卷"}
                 </button>}
