@@ -57,6 +57,10 @@ function rewriteToHome(request: NextRequest): NextResponse {
 
 export async function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl;
+  // Only the controlling service worker can supply a local export.
+  if (pathname === "/api/local-backup") {
+    return new NextResponse(null, { status: 410, headers: { "Cache-Control": "no-store" } });
+  }
 
   if (isSelfHostedModeEnabled()) {
     return NextResponse.next();

@@ -616,9 +616,13 @@ export async function readBackupManifest(blob: BackupInput): Promise<BackupManif
   return parseManifestFile(manifestFile);
 }
 
-export async function downloadBackupBlob(source: BackupOutput, manifest: BackupManifest, options: DownloadFileOptions = {}, prefix = ""): Promise<void> {
+export function backupFilename(manifest: BackupManifest) {
   const date = manifest.createdAt.replace(/[:.]/g, "-").slice(0, 19);
-  const filename = `${prefix}ai-phone-backup-${date}.zip`;
+  return `ai-phone-backup-${date}.zip`;
+}
+
+export async function downloadBackupBlob(source: BackupOutput, manifest: BackupManifest, options: DownloadFileOptions = {}, prefix = ""): Promise<void> {
+  const filename = prefix + backupFilename(manifest);
   const blob = source instanceof Blob ? source : new File(source.chunks, filename, { type: "application/zip" });
   if (blob.size !== source.size) throw new DOMException("Incomplete ZIP", "NotReadableError");
   const zipBlob = blob.type === "application/zip" ? blob : blob.slice(0, blob.size, "application/zip");

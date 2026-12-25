@@ -48,6 +48,7 @@ import {
   type BackupInput,
   joinBackupParts,
   downloadBackupBlob,
+  backupFilename,
   formatBytes,
   importBackupBlob,
   inspectData,
@@ -67,6 +68,7 @@ import {
 import { clearStorageCategory, scanStorageSpace, type StorageCategoryId, type StorageCategoryStat } from "@/lib/storage-space";
 import { isAndroidBrowser, isIOSBrowser } from "@/lib/download-utils";
 import { startBackupTask } from "@/lib/backup-diagnostics";
+import { downloadZipDirect } from "@/lib/backup-direct-download";
 import type { BackupManifest, DataModuleId, DataSnapshot, ImportResult, ModuleStats } from "@/lib/data-management/types";
 
 type PendingImport = {
@@ -294,6 +296,8 @@ export function DataManagement({ onNotice }: DataManagementProps) {
   const [pendingImport, setPendingImport] = useState<PendingImport | null>(null);
   const [pendingExport, setPendingExport] = useState<PendingExport | null>(null);
   const [exportSaving, setExportSaving] = useState(false);
+  const direct = useRef<AbortController | null>(null);
+  useEffect(() => () => direct.current?.abort(), []);
   const [shareStatus, setShareStatus] = useState("");
   const [preparingParts, setPreparingParts] = useState(false);
   const [confirmRequest, setConfirmRequest] = useState<ConfirmRequest | null>(null);
@@ -483,6 +487,35 @@ export function DataManagement({ onNotice }: DataManagementProps) {
     download.complete();
     return `已导出 ${manifest.modules.length} 个模块，ZIP ${formatBytes(blob.size)}${note}。${warnNote}`;
   }, false); // Export is read-only. Do not rescan IndexedDB while iOS reads the ZIP.
+
+  const saveDirect = async () => {
+    if (direct.current) return direct.current.abort();
+    if (!pendingExport || pendingExport.blob instanceof Blob || exportSaving || preparingParts) return;
+    const { blob, manifest, readyAt } = pendingExport;
+    const trace = startBackupTask("整包直存", blob.size, readyAt);
+    direct.current = new AbortController();
+    setExportSaving(true);
+    setShareStatus("正在传输完整 ZIP，请保持页面打开。");
+    try {
+      await downloadZipDirect(blob, backupFilename(manifest), direct.current.signal);
+      trace.complete();
+      setShareStatus("已传给浏览器，请在“文件”中核对 ZIP 大小。找不到文件时可尝试其他保存方式。");
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") {
+        trace.cancel();
+        setShareStatus("传输已停止，可重新保存。");
+      } else if (error instanceof DOMException && error.name === "TimeoutError") {
+        trace.timeout();
+        setShareStatus("传输超时，请先核对“文件”，也可改用其他保存方式。");
+      } else {
+        trace.fail(error);
+        setShareStatus("整包直存暂不可用，可尝试其他保存方式。");
+      }
+    } finally {
+      direct.current = null;
+      setExportSaving(false);
+    }
+  };
 
   const prepareParts = async () => {
     if (!pendingExport || pendingExport.blob instanceof Blob || exportSaving || preparingParts) return;
@@ -1076,7 +1109,7 @@ export function DataManagement({ onNotice }: DataManagementProps) {
                 {pendingExport.parts.length > 0
                   ? `共 ${pendingExport.parts.length} 卷。请逐卷分享，选择“存储到文件”，全部存入同一文件夹后再关闭。恢复时请一次选齐所有分卷，无需解压。`
                   : isIOSBrowser()
-                  ? "点击下方按钮分享完整 ZIP，选择“存储到文件”。确认保存后再关闭。"
+                  ? "分享时请选择“存储到文件”。若分享面板未出现，可尝试直接下载。确认保存后再关闭。"
                   : "备份文件已准备好。请点击下方按钮下载文件。"}
               </p>
               {pendingExport.parts.map((blob, i) => (
@@ -1089,12 +1122,16 @@ export function DataManagement({ onNotice }: DataManagementProps) {
             <div className="modal-footer" data-ui="modal-footer" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
               {shareStatus && <span role="status" className="menu-desc">{shareStatus}</span>}
               <button type="button" className={pendingExport.parts.length ? "ui-btn ui-btn-outline" : "ui-btn ui-btn-primary"} style={{ width: "100%", whiteSpace: "nowrap" }} onClick={() => void savePendingExport()} disabled={exportSaving || preparingParts}>
-                {exportSaving
+                {exportSaving && !direct.current
                   ? <><Loader2 size={16} className="animate-spin" /> {isIOSBrowser() ? "打开中…" : "下载中…"}</>
                   : isIOSBrowser()
                     ? <><Share2 size={16} /> {pendingExport.parts.length ? "改存完整 ZIP（单文件）" : "分享/保存文件"}</>
                     : <><Download size={16} /> 下载备份文件</>}
               </button>
+              {!(pendingExport.blob instanceof Blob) && !pendingExport.parts.length &&
+                <button type="button" className="ui-btn ui-btn-outline" onClick={() => void saveDirect()} disabled={(exportSaving && !direct.current) || preparingParts}>
+                  <Download size={16} /> {direct.current ? "停止传输" : "直接下载完整 ZIP（实验）"}
+                </button>}
               {!(pendingExport.blob instanceof Blob) && pendingExport.blob.size > PART_BYTES && !pendingExport.parts.length &&
                 <button type="button" className="ui-btn ui-btn-outline" onClick={() => void prepareParts()} disabled={exportSaving || preparingParts}>
                   {preparingParts ? "准备分卷中…" : "无法保存？改用分卷"}

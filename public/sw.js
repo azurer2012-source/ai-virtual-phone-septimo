@@ -171,8 +171,76 @@ self.addEventListener("notificationclick", (event) => {
   );
 });
 
+// One-use local downloads. Keep the port alive until the consumer finishes or stalls.
+const localBackups = new Map();
+self.addEventListener("message", (event) => {
+  if (event.data?.type !== "float-zip-v1" || event.source?.type !== "window") return;
+  const { size, filename } = event.data;
+  const [port] = event.ports;
+  if (!port || !Number.isSafeInteger(size) || size <= 0 ||
+      !/^ai-phone-backup-[0-9T-]{19}\.zip$/.test(filename)) return;
+
+  const id = crypto.randomUUID();
+  let timer, stream, resolvePull, finish;
+  let received = 0;
+  event.waitUntil(new Promise(resolve => { finish = resolve; }));
+  function end(result) {
+    clearTimeout(timer);
+    localBackups.delete(id);
+    if (result !== "done") stream?.error();
+    resolvePull?.();
+    port.postMessage(result);
+    port.close();
+    finish();
+  }
+  function watchdog() {
+    clearTimeout(timer);
+    timer = setTimeout(() => end("timeout"), 30000);
+  }
+  port.onmessage = ({ data }) => {
+    if (!resolvePull || !(data instanceof Uint8Array) || !data.length ||
+        received + data.length > size) return end("failed");
+    watchdog();
+    received += data.length;
+    stream.enqueue(data);
+    resolvePull();
+    resolvePull = null;
+    if (received === size) {
+      stream.close();
+      end("done");
+    }
+  };
+  localBackups.set(id, () => {
+    localBackups.delete(id);
+    const body = new ReadableStream({
+      pull(controller) {
+        stream = controller;
+        return new Promise(resolve => {
+          resolvePull = resolve;
+          port.postMessage("next");
+        });
+      },
+      cancel() { end("failed"); },
+    });
+    return new Response(body, { headers: {
+      "Content-Type": "application/zip",
+      "Content-Disposition": 'attachment; filename="' + filename + '"',
+      "Content-Length": String(size),
+      "Cache-Control": "no-store",
+    } });
+  });
+  watchdog();
+  port.postMessage({ id });
+});
+
 self.addEventListener("fetch", (event) => {
   const { request } = event;
+  const url = new URL(request.url);
+  if (url.origin === self.location.origin && url.pathname === "/api/local-backup") {
+    const take = request.mode === "navigate" && request.method === "GET" && localBackups.get(url.searchParams.get("id"));
+    event.respondWith(take ? take() : new Response(null, { status: 410, headers: { "Cache-Control": "no-store" } }));
+    return;
+  }
   if (request.mode === "navigate") {
     event.respondWith(networkFirst(request));
     return;

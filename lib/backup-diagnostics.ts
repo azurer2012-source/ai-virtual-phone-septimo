@@ -22,6 +22,7 @@ export function backupResult(task: BackupTask) {
     if (task.state === "aborted") return "中止";
     if (task.state === "failed") return "失败";
     if (task.stage === "系统分享") return "系统已返回，保存需核对";
+    if (task.stage === "整包直存") return "已传给浏览器，保存需核对";
     return task.stage === "浏览器下载" ? "已请求下载" : "完成";
 }
 
@@ -56,6 +57,7 @@ export function startBackupTask(stage: BackupTask["stage"], bytes?: number, read
             finish(failure.state, failure.error);
             return task.stage + " · " + failure.error;
         },
+        cancel() { finish("aborted"); },
         timeout() { finish("timeout"); },
     };
 }
