@@ -14,7 +14,7 @@ const root = path.resolve(__dirname, "..");
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "float-diagnostics-test-"));
 const page = path.join(scratch, "index.html");
 const modules = {};
-for (const name of ["chat-diagnostic-trace", "diagnostic-issues", "diagnostic-round-buffer", "cache-diagnostics", "cache-diagnostic-export", "debug-store", "llm-http", "image-diagnostics", "chat-reply-error", "proactive-diagnostics", "memory-service", "memory-diagnostics", "memory-injector"]) {
+for (const name of ["backup-diagnostics", "download-utils", "pwa-display-mode", "chat-diagnostic-trace", "diagnostic-issues", "diagnostic-round-buffer", "cache-diagnostics", "cache-diagnostic-export", "debug-store", "llm-http", "image-diagnostics", "chat-reply-error", "proactive-diagnostics", "memory-service", "memory-diagnostics", "memory-injector"]) {
     modules["./" + name] = ts.transpileModule(fs.readFileSync(path.join(root, "lib", name + ".ts"), "utf8"), {
         compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
     }).outputText;
@@ -79,6 +79,21 @@ window.onerror = message => finish("FAIL " + message);
         v1.onsuccess = () => {v1.result.close();resolve();};
     });
     check((await loadChatDiagnostics("legacy"))[0]?.id === "existing-round", "database upgrade lost phase-one data");
+    const { startBackupTask } = require("./backup-diagnostics");
+    const { loadBackupTasks } = require("./chat-diagnostic-trace");
+    const attempt = startBackupTask("创建文件", 128 * 1048576, Date.now() - 1200);
+    attempt.onShareStage("检查分享支持");
+    attempt.onShareStage("系统分享");
+    attempt.fail(new DOMException("Abort due to error while reading files. sentinel-private", "AbortError"));
+    startBackupTask("系统分享", 42).fail(new DOMException("Abort due to cancellation of share.", "AbortError"));
+    startBackupTask("系统分享", 43).timeout();
+    startBackupTask("打包").complete(44);
+    const backups = await loadBackupTasks();
+    const failedBackup = backups.find(row => row.state === "failed");
+    check(backups.length === 4 && failedBackup?.stage === "系统分享" && failedBackup.error.includes("读取文件失败")
+        && failedBackup.waitMs >= 1200 && failedBackup.bytes === 128 * 1048576, "backup stage or size lost");
+    check(["aborted", "timeout", "returned"].every(state => backups.some(row => row.state === state))
+        && !JSON.stringify(backups).includes("sentinel-private"), "backup outcome or redaction failed");
     const { fetchLlmPayload, diagnosticRequestId } = require("./llm-http");
     const { setCacheDiagnostics, getCacheDiagnostics, getOpusLedger, captureCacheRequest, describeCacheComparison,
         selectCacheComparison, clearCacheDiagnostics, clearOpusLedger, finishCacheRequest, startOpusCapture, recordOpus } = require("./cache-diagnostics");

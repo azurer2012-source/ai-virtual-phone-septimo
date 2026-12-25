@@ -418,7 +418,7 @@ const ZIP_FLUSH_BYTES = 8 * 1024 * 1024;
  * 一片，几百 MB 的备份到这一步仍可能被系统杀页——前面省下来的全白省。改成边压边把
  * 分片封进 Blob（浏览器通常落盘），堆里任何时刻只留最后不到 8MB。
  */
-function generateZipBlob(zip: JSZip): Promise<Blob> {
+function generateZipBlob(zip: JSZip, storeOnly = false): Promise<Blob> {
   return new Promise((resolve, reject) => {
     const parts: Blob[] = [];
     // Cast 同 serializers.bytesToBlob：TS 5.7 把 Uint8Array 标成 <ArrayBufferLike>，
@@ -434,7 +434,7 @@ function generateZipBlob(zip: JSZip): Promise<Blob> {
     };
 
     try {
-      zip.generateInternalStream({ type: "uint8array", compression: "DEFLATE" })
+      zip.generateInternalStream({ type: "uint8array", compression: storeOnly ? "STORE" : "DEFLATE", streamFiles: storeOnly })
         .on("data", (chunk: Uint8Array) => {
           pending.push(chunk as unknown as BlobPart);
           pendingBytes += chunk.length;
@@ -479,21 +479,63 @@ export async function readBackupBlob(blob: Blob): Promise<BackupEnvelope> {
 }
 
 /** Read only the tiny manifest for the import preview; module JSON stays compressed. */
+// Each volume is a valid ZIP for iOS Files. Its entry identifies the original
+// archive even when Files renames a download or returns selections out of order.
+export const PART_BYTES = 48 * 1024 * 1024;
+const PART_ENTRY = /^float-v1-([a-f0-9]{64})-(\d+)-(\d+)\.part$/;
+
+export async function createBackupParts(blob: Blob): Promise<Blob[]> {
+  const count = Math.ceil(blob.size / PART_BYTES);
+  if (count < 2) return [];
+  const digest = await sha256BlobHex(blob);
+  const parts: Blob[] = [];
+  for (let i = 0; i < count; i++) {
+    const zip = new JSZip();
+    const slice = blob.slice(i * PART_BYTES, (i + 1) * PART_BYTES);
+    zip.file(`float-v1-${digest}-${i + 1}-${count}.part`, await slice.arrayBuffer());
+    parts.push(await generateZipBlob(zip, true));
+  }
+  return parts;
+}
+
+export async function joinBackupParts(files: Blob[]): Promise<Blob> {
+  if (files.length === 1) return files[0];
+  if (!files.length) throw new Error("请选择备份文件。");
+  const chunks: Blob[] = [];
+  let digest = "";
+  for (const file of files) {
+    const zip = await JSZip.loadAsync(file);
+    const names = Object.keys(zip.files);
+    const match = names.length === 1 && PART_ENTRY.exec(names[0]);
+    if (!match || (digest && digest !== match[1])) throw new Error("请选择同一份备份的全部分卷，或单独选择完整 ZIP。");
+    digest = match[1];
+    const index = Number(match[2]) - 1;
+    const count = Number(match[3]);
+    if (count !== files.length) throw new Error(`本组共 ${count} 卷，请一次选齐全部分卷。`);
+    if (index < 0 || index >= count || chunks[index]) throw new Error("分卷重复或编号错误，请重新选择。");
+    chunks[index] = await zip.files[names[0]].async("blob");
+  }
+  const result = new Blob(chunks, { type: "application/zip" });
+  if (await sha256BlobHex(result) !== digest) throw new Error("分卷校验失败，请重新保存或选择完整文件。");
+  return result;
+}
+
 export async function readBackupManifest(blob: Blob): Promise<BackupManifest> {
   const zip = await JSZip.loadAsync(blob);
+  if (Object.keys(zip.files).some(name => PART_ENTRY.test(name))) throw new Error("这是分卷备份，请一次选齐全部分卷，无需解压。");
   const manifestFile = zip.file("manifest.json");
   if (!manifestFile) throw new Error("备份文件缺少 manifest.json");
   return parseManifestFile(manifestFile);
 }
 
-export async function downloadBackupBlob(blob: Blob, manifest: BackupManifest, options: DownloadFileOptions = {}): Promise<void> {
+export async function downloadBackupBlob(blob: Blob, manifest: BackupManifest, options: DownloadFileOptions = {}, prefix = ""): Promise<void> {
   const date = manifest.createdAt.replace(/[:.]/g, "-").slice(0, 19);
   const zipBlob = blob.type === "application/zip" ? blob : blob.slice(0, blob.size, "application/zip");
   // Plain .zip extension so iOS Safari's file picker recognizes the type and
   // lets the user select it for import (a custom .aiphone extension is greyed
   // out on iOS, which has no UTI for it). The backup is validated by the
   // manifest's format/version on import, not by the file extension.
-  await downloadFile(zipBlob, `ai-phone-backup-${date}.zip`, options);
+  await downloadFile(zipBlob, `${prefix}ai-phone-backup-${date}.zip`, options);
 }
 
 export async function importBackupBlob(blob: Blob, moduleIds?: DataModuleId[], options: ImportOptions = {}): Promise<ImportResult> {

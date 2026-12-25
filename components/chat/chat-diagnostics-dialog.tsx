@@ -13,7 +13,8 @@ import { MemoryDetail, RequestDiagnosticDetail } from "./request-diagnostic-deta
 import { ApiLogEntry } from "./api-log-entry";
 import { getApiLogs } from "@/lib/api-log-store";
 import { loadCharacters } from "@/lib/character-storage";
-import { isToolAnomaly, loadObRetryTasks, loadMomentPostTasks, loadCalendarTasks, type CalendarTask, type MomentPostTask } from "@/lib/chat-diagnostic-trace";
+import { isToolAnomaly, loadObRetryTasks, loadMomentPostTasks, loadCalendarTasks, loadBackupTasks, type BackupTask, type CalendarTask, type MomentPostTask } from "@/lib/chat-diagnostic-trace";
+import { backupResult } from "@/lib/backup-diagnostics";
 import { pendingObTasks, type ObRetryTask } from "@/lib/ob-write-guard";
 
 function toolName(step: ChatDiagnostic["steps"][number]) {
@@ -125,6 +126,7 @@ export function ChatDiagnosticsDialog({ inline = false, away = false, sessionId,
     const [tasks, setTasks] = useState<ObRetryTask[]>([]);
     const [posts, setPosts] = useState<MomentPostTask[]>([]);
     const [calendar, setCalendar] = useState<CalendarTask[]>([]);
+    const [backups, setBackups] = useState<BackupTask[]>([]);
     const [focusedTask, setFocusedTask] = useState<string>();
     const [logRequest, setLogRequest] = useState<string>();
     const logTrigger = useRef<HTMLElement | null>(null);
@@ -233,7 +235,8 @@ export function ChatDiagnosticsDialog({ inline = false, away = false, sessionId,
                 imageTarget ? [] : read("OB 重试", loadObRetryTasks),
                 globalView ? read("朋友圈发帖", loadMomentPostTasks) : [],
                 globalView ? read("日历更新", loadCalendarTasks) : [],
-            ]).then(([rows, imageRows, saved, postRows, calendarRows]) => {
+                globalView ? read("本地备份", loadBackupTasks) : [],
+            ]).then(([rows, imageRows, saved, postRows, calendarRows, backupRows]) => {
                 if (!active) return;
                 const matched = mode ? diagnosticsForMessage(rows, mode, messageId) : rows;
                 const roundIds = new Set(matched.map(round => round.id));
@@ -243,6 +246,7 @@ export function ChatDiagnosticsDialog({ inline = false, away = false, sessionId,
                     matched.some(round => round.steps.some(step => step.ob?.retryId === task.id))).sort((a,b) => b.due - a.due));
                 setPosts(postRows.reverse());
                 setCalendar(calendarRows.reverse());
+                setBackups(backupRows.reverse());
                 if (firstLoad && messageId && !imageTarget && !initialRequest) {
                     const failed = matched.flatMap(round => round.steps).find(failedStep);
                     const failedImage = unresolvedImages(imageRows.filter(img => img.kind === "chat" && img.sessionId === sessionId &&
@@ -275,7 +279,9 @@ export function ChatDiagnosticsDialog({ inline = false, away = false, sessionId,
     const unconfirmed = (task: CalendarTask) => task.state === "running" && Date.now() - task.at > 15 * 60000;
     const visibleCalendar = !globalView || selectedRoundId ? [] : calendar.filter(task =>
         !showAnomalies || unconfirmed(task) || ["failed", "invalid", "missing_api"].includes(task.state));
-    const backgroundCount = visibleTasks.length + visiblePosts.length + visibleCalendar.length;
+    const visibleBackups = !globalView || selectedRoundId ? [] : backups.filter(task =>
+        !showAnomalies || (task.state === "running" ? Date.now() - task.at > 60000 : task.state !== "returned"));
+    const backgroundCount = visibleTasks.length + visiblePosts.length + visibleCalendar.length + visibleBackups.length;
     const visibleImages = images.filter(image => !selectedRoundId || image.roundId === selectedRoundId);
     const billed = new Set(getOpusLedger().flatMap(group => group.entries.map(item => item.id)));
     const snapshots = new Map(cache.snapshots.map(snapshot => [snapshot.id, snapshot]));
@@ -491,6 +497,22 @@ export function ChatDiagnosticsDialog({ inline = false, away = false, sessionId,
         </details>;
     };
 
+    const renderBackup = (task: BackupTask) => (
+        <details key={task.id} data-record={task.id} className="chat-diagnostics-entry">
+            <summary>
+                本地备份 · {task.stage} · {backupResult(task)}
+                {contextLine(task.bytes === undefined ? task.environment :
+                    (task.part ? "第 " + task.part + " 卷" : "完整 ZIP") + " · " + (task.bytes / 1048576).toFixed(2) + " MiB", task.at)}
+            </summary>
+            {task.error && <p>{task.error}</p>}
+            <p>{task.environment}{task.elapsed !== undefined && " · 耗时 " + task.elapsed + " 毫秒"}</p>
+            {task.bytes !== undefined && <p>文件大小 {task.bytes.toLocaleString()} 字节</p>}
+            {task.waitMs !== undefined && <p>打包后 {(task.waitMs / 1000).toFixed(1)} 秒点击保存</p>}
+            {task.active !== undefined && <p>调用时浏览器{task.active ? "检测到" : "未检测到"}用户操作</p>}
+            {task.stage === "系统分享" && <p>系统返回值不能证明文件已保存，请在“文件”中核对。</p>}
+        </details>
+    );
+
     const renderCalendar = (task: CalendarTask) => {
         const source = { weekly: "每周自主计划", manual: "手动补全", online: "线上私聊", offline: "线下私聊" }[task.trigger];
         const result = {
@@ -567,6 +589,7 @@ export function ChatDiagnosticsDialog({ inline = false, away = false, sessionId,
             expanded={expandedSection === "background"} onToggle={() => toggleSection("background")}>
             {!backgroundCount && !unavailable.length && <p>暂无记录。</p>}
             {[...visiblePosts.map(task => ({ at: task.at, node: renderPost(task) })),
+              ...visibleBackups.map(task => ({ at: task.at, node: renderBackup(task) })),
               ...visibleCalendar.map(task => ({ at: task.at, node: renderCalendar(task) }))]
                 .sort((a, b) => b.at - a.at).map(entry => entry.node)}
             {visibleTasks.map(renderRetry)}
@@ -587,6 +610,7 @@ export function ChatDiagnosticsDialog({ inline = false, away = false, sessionId,
         for (const image of unresolvedImages(images)) events.push({ at: image.at, node: renderImage(image) });
         for (const post of visiblePosts) events.push({ at: post.at, node: renderPost(post) });
         for (const task of visibleCalendar) events.push({ at: task.at, node: renderCalendar(task) });
+        for (const task of visibleBackups) events.push({ at: task.at, node: renderBackup(task) });
         for (const task of visibleTasks) if (!merged.has(task.id)) events.push({ at: task.finishedAt ?? task.due, node: renderRetry(task) });
         return events.length ? events.sort((a, b) => b.at - a.at).map(event => event.node) : unavailable.length ? null : <p>暂无异常。</p>;
     };

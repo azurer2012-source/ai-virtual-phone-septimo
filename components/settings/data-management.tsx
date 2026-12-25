@@ -42,6 +42,9 @@ import { CloudDownload } from "lucide-react";
 import {
   clearModules,
   createBackupBlob,
+  createBackupParts,
+  PART_BYTES,
+  joinBackupParts,
   downloadBackupBlob,
   formatBytes,
   importBackupBlob,
@@ -61,15 +64,18 @@ import {
 } from "@/lib/media-maintenance";
 import { clearStorageCategory, scanStorageSpace, type StorageCategoryId, type StorageCategoryStat } from "@/lib/storage-space";
 import { isAndroidBrowser, isIOSBrowser } from "@/lib/download-utils";
+import { startBackupTask } from "@/lib/backup-diagnostics";
 import type { BackupManifest, DataModuleId, DataSnapshot, ImportResult, ModuleStats } from "@/lib/data-management/types";
 
 type PendingImport = {
-  file: File;
+  file: Blob;
   manifest: BackupManifest;
 };
 
 type PendingExport = {
   blob: Blob;
+  parts: Blob[];
+  readyAt: number;
   manifest: BackupManifest;
 };
 
@@ -286,6 +292,8 @@ export function DataManagement({ onNotice }: DataManagementProps) {
   const [pendingImport, setPendingImport] = useState<PendingImport | null>(null);
   const [pendingExport, setPendingExport] = useState<PendingExport | null>(null);
   const [exportSaving, setExportSaving] = useState(false);
+  const [shareStatus, setShareStatus] = useState("");
+  const [preparingParts, setPreparingParts] = useState(false);
   const [confirmRequest, setConfirmRequest] = useState<ConfirmRequest | null>(null);
   const [restartNotice, setRestartNotice] = useState<RestartNotice | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -429,12 +437,12 @@ export function DataManagement({ onNotice }: DataManagementProps) {
     });
   }, [onNotice]);
 
-  const runAction = async (label: string, action: () => Promise<string | void>) => {
+  const runAction = async (label: string, action: () => Promise<string | void>, refreshStats = true) => {
     setBusy(label);
     try {
       const message = await action();
       if (message) onNotice?.(message);
-      await reloadStats();
+      if (refreshStats) await reloadStats();
     } catch (error) {
       onNotice?.(error instanceof Error ? error.message : "操作失败，请稍后再试。");
       console.warn("[DataManagement] action failed:", error);
@@ -454,37 +462,85 @@ export function DataManagement({ onNotice }: DataManagementProps) {
 
   const executeExport = (moduleIds: DataModuleId[]) => runAction("导出中", async () => {
     // 本地文件带上云服务连接信息：恢复后云备份直接是通的，不用再走一遍部署
-    const { blob, manifest, warnings } = await createBackupBlob(moduleIds, { excludeMedia: cloudConfig.excludeMedia, includeCloudCredentials: true });
+    const packing = startBackupTask("打包");
+    const { blob, manifest, warnings } = await createBackupBlob(moduleIds, { excludeMedia: cloudConfig.excludeMedia, includeCloudCredentials: true })
+      .catch(error => { packing.fail(error); throw error; });
+    packing.complete(blob.size);
     const note = manifest.mediaExcluded ? "（不含图片/多媒体）" : "";
     // 导出侧不静默：数据库打不开 / 关键模块 0 记录必须当面告知，
     // 否则用户会带着一个"看起来成功、实际缺整库"的备份走（用户实报踩坑）
     const warnNote = warnings.length > 0 ? `⚠️ ${warnings.join("；")}` : "";
     if (isIOSBrowser() || isAndroidBrowser()) {
-      setPendingExport({ blob, manifest });
-      return `备份文件已生成：${manifest.modules.length} 个模块，${formatBytes(manifest.totalBytes)}${note}。请点“保存备份文件”。${warnNote}`;
+      setShareStatus("");
+      setPendingExport({ blob, manifest, parts: [], readyAt: Date.now() });
+      return warnNote;
     }
-    await downloadBackupBlob(blob, manifest, { disableNativeShare: true });
-    return `已导出 ${manifest.modules.length} 个模块，${formatBytes(manifest.totalBytes)}${note}。${warnNote}`;
-  });
+    const download = startBackupTask("浏览器下载", blob.size);
+    await downloadBackupBlob(blob, manifest, { disableNativeShare: true })
+      .catch(error => { download.fail(error); throw error; });
+    download.complete();
+    return `已导出 ${manifest.modules.length} 个模块，ZIP ${formatBytes(blob.size)}${note}。${warnNote}`;
+  }, false); // Export is read-only. Do not rescan IndexedDB while iOS reads the ZIP.
 
-  const savePendingExport = async () => {
-    if (!pendingExport || exportSaving) return;
-    setExportSaving(true);
+  const prepareParts = async () => {
+    if (!pendingExport || exportSaving || preparingParts) return;
+    const trace = startBackupTask("准备分卷", pendingExport.blob.size);
+    setPreparingParts(true);
+    setShareStatus("");
     try {
-      const useNativeShare = isIOSBrowser();
-      await downloadBackupBlob(pendingExport.blob, pendingExport.manifest, useNativeShare ? { nativeShareOnly: true } : { disableNativeShare: true });
-      setPendingExport(null);
-      onNotice?.(useNativeShare ? "已打开系统分享，请选择“存储到文件”。" : "已开始下载备份文件。");
+      const parts = await createBackupParts(pendingExport.blob);
+      setPendingExport({ ...pendingExport, parts });
+      trace.complete();
     } catch (error) {
-      onNotice?.(error instanceof Error ? error.message : "无法打开系统分享，请稍后再试。");
+      setShareStatus(trace.fail(error) + "。仍可重试完整 ZIP。");
     } finally {
+      setPreparingParts(false);
+    }
+  };
+
+  const savePendingExport = async (part?: number) => {
+    if (!pendingExport || exportSaving || preparingParts) return;
+    const useNativeShare = isIOSBrowser();
+    const target = part ? pendingExport.parts[part - 1] : pendingExport.blob;
+    const trace = startBackupTask(useNativeShare ? "创建文件" : "浏览器下载", target.size, pendingExport.readyAt, part);
+    setExportSaving(true);
+    let timer: number | undefined;
+    const timeout = new Error("系统分享结果未确认，请先检查“文件”，未保存可重试。");
+    try {
+      const count = pendingExport.parts.length;
+      const prefix = part ? `part-${String(part).padStart(2, "0")}-of-${count}-` : "";
+      setShareStatus("");
+      const request = downloadBackupBlob(target, pendingExport.manifest, useNativeShare
+        ? { nativeShareOnly: true, onShareStage: trace.onShareStage } : { disableNativeShare: true }, prefix);
+      if (useNativeShare) {
+        // A stalled share sheet must not lock the only copy of a prepared backup.
+        await Promise.race([request, new Promise<never>((_, reject) => {
+          timer = window.setTimeout(() => reject(timeout), 60000);
+        })]);
+        setShareStatus(`已请求分享${part ? "第 " + part + " 卷" : "完整 ZIP"}。请在“文件”中核对，未保存可重试。`);
+      } else {
+        await request;
+        setPendingExport(null);
+        onNotice?.("已开始下载备份文件。");
+      }
+      trace.complete();
+    } catch (error) {
+      if (error === timeout) {
+        trace.timeout();
+        setShareStatus(timeout.message);
+      } else {
+        setShareStatus(trace.fail(error) + "。可重试，详情见诊断中心。");
+      }
+    } finally {
+      window.clearTimeout(timer);
       setExportSaving(false);
     }
   };
 
-  const handleFileSelected = async (file: File | undefined) => {
-    if (!file) return;
+  const handleFileSelected = async (files: File[]) => {
+    if (!files.length) return;
     await runAction("读取备份", async () => {
+      const file = await joinBackupParts(files);
       const manifest = await readBackupManifest(file);
       setPendingImport({ file, manifest });
       setSelectedImportModules(manifest.modules.map((module) => module.id));
@@ -790,7 +846,8 @@ export function DataManagement({ onNotice }: DataManagementProps) {
             type="file"
             accept=".aiphone,.zip,application/zip"
             className="hidden"
-            onChange={(event) => void handleFileSelected(event.target.files?.[0])}
+            multiple
+            onChange={(event) => void handleFileSelected(Array.from(event.target.files ?? []))}
           />
         </div>
       </div>
@@ -1003,31 +1060,44 @@ export function DataManagement({ onNotice }: DataManagementProps) {
       )}
 
       {pendingExport && (
-        <div className="modal-overlay" data-ui="modal" onClick={() => { if (!exportSaving) setPendingExport(null); }}>
+        <div className="modal-overlay" data-ui="modal" onClick={() => { if (!exportSaving && !isIOSBrowser()) setPendingExport(null); }}>
           <div className="modal-dialog data-import-modal" data-ui="modal-dialog" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header" data-ui="modal-header">
               <h3 className="modal-title">保存备份文件</h3>
             </div>
             <div className="modal-body" data-ui="modal-body" style={{ textAlign: "left", width: "100%" }}>
               <p className="menu-desc" style={{ marginBottom: 12 }}>
-                {pendingExport.manifest.modules.length} 个模块 · {formatBytes(pendingExport.manifest.totalBytes)}
+                {pendingExport.manifest.modules.length} 个模块 · ZIP {formatBytes(pendingExport.blob.size)}
                 {pendingExport.manifest.mediaExcluded ? " · 不含图片/多媒体" : ""}
               </p>
               <p className="menu-desc">
-                {isIOSBrowser()
-                  ? "iOS 需要从系统分享面板保存备份文件。请点击下方按钮，然后选择“存储到文件”。"
+                {pendingExport.parts.length > 0
+                  ? `共 ${pendingExport.parts.length} 卷。请逐卷分享，选择“存储到文件”，全部存入同一文件夹后再关闭。恢复时请一次选齐所有分卷，无需解压。`
+                  : isIOSBrowser()
+                  ? "点击下方按钮分享完整 ZIP，选择“存储到文件”。确认保存后再关闭。"
                   : "备份文件已准备好。请点击下方按钮下载文件。"}
               </p>
+              {pendingExport.parts.map((blob, i) => (
+                <button key={i} type="button" className="ui-btn ui-btn-primary" style={{ width: "100%", marginTop: 8 }}
+                  onClick={() => void savePendingExport(i + 1)} disabled={exportSaving}>
+                  <Share2 size={16} /> 保存第 {i + 1} 卷 · {formatBytes(blob.size)}
+                </button>
+              ))}
             </div>
             <div className="modal-footer" data-ui="modal-footer" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              <button type="button" className="ui-btn ui-btn-primary" style={{ width: "100%", whiteSpace: "nowrap" }} onClick={() => void savePendingExport()} disabled={exportSaving}>
+              {shareStatus && <span role="status" className="menu-desc">{shareStatus}</span>}
+              <button type="button" className={pendingExport.parts.length ? "ui-btn ui-btn-outline" : "ui-btn ui-btn-primary"} style={{ width: "100%", whiteSpace: "nowrap" }} onClick={() => void savePendingExport()} disabled={exportSaving || preparingParts}>
                 {exportSaving
                   ? <><Loader2 size={16} className="animate-spin" /> {isIOSBrowser() ? "打开中…" : "下载中…"}</>
                   : isIOSBrowser()
-                    ? <><Share2 size={16} /> 分享/保存文件</>
+                    ? <><Share2 size={16} /> {pendingExport.parts.length ? "改存完整 ZIP（单文件）" : "分享/保存文件"}</>
                     : <><Download size={16} /> 下载备份文件</>}
               </button>
-              <button type="button" className="ui-btn ui-btn-outline" style={{ width: "100%", whiteSpace: "nowrap" }} onClick={() => setPendingExport(null)} disabled={exportSaving}>取消</button>
+              {isIOSBrowser() && pendingExport.blob.size > PART_BYTES && !pendingExport.parts.length &&
+                <button type="button" className="ui-btn ui-btn-outline" onClick={() => void prepareParts()} disabled={exportSaving || preparingParts}>
+                  {preparingParts ? "准备分卷中…" : "无法保存？改用分卷"}
+                </button>}
+              <button type="button" className="ui-btn ui-btn-outline" style={{ width: "100%", whiteSpace: "nowrap" }} onClick={() => setPendingExport(null)} disabled={exportSaving || preparingParts}>{isIOSBrowser() ? "关闭" : "取消"}</button>
             </div>
           </div>
         </div>

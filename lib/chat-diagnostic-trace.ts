@@ -60,9 +60,12 @@ let database: Promise<IDBDatabase> | undefined;
 export function openDiagnosticDatabase() {
     if (database) return database;
     database = new Promise<IDBDatabase>((resolve, reject) => {
-        const request = indexedDB.open("float-chat-diagnostics-v1", 5);
+        const request = indexedDB.open("float-chat-diagnostics-v1", 6);
         request.onupgradeneeded = () => {
             const db = request.result;
+            if (!db.objectStoreNames.contains("backupTasks")) {
+                db.createObjectStore("backupTasks", { keyPath: "id" }).createIndex("at", "at");
+            }
             if (!db.objectStoreNames.contains("calendarTasks")) {
                 db.createObjectStore("calendarTasks", { keyPath: "id" }).createIndex("at", "at");
             }
@@ -394,7 +397,29 @@ export async function trackCalendarTask<T>(characterId: string, trigger: Calenda
     }
 }
 
-function saveBackgroundTask(name: string, index: string, task: ObRetryTask | MomentPostTask | CalendarTask) {
+export type BackupTask = {
+    id: string;
+    at: number;
+    environment: string;
+    stage: "打包" | "准备分卷" | "创建文件" | "检查分享支持" | "系统分享" | "浏览器下载";
+    state: "running" | "returned" | "failed" | "timeout" | "aborted";
+    bytes?: number;
+    part?: number;
+    elapsed?: number;
+    waitMs?: number;
+    active?: boolean;
+    error?: string;
+};
+
+export function loadBackupTasks(): Promise<BackupTask[]> {
+    return loadBackgroundTasks("backupTasks", "at");
+}
+
+export function saveBackupTask(task: BackupTask) {
+    saveBackgroundTask("backupTasks", "at", { ...task });
+}
+
+function saveBackgroundTask(name: string, index: string, task: ObRetryTask | MomentPostTask | CalendarTask | BackupTask) {
     void openDiagnosticDatabase().then(db => {
         const store = db.transaction(name, "readwrite").objectStore(name);
         store.put(task);
