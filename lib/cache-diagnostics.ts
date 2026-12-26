@@ -3,7 +3,7 @@ import type { LlmRequestPayload } from "./llm-provider-adapter";
 import type { DiagnosticRequestSource, ProactiveDiagnostic } from "./chat-diagnostic-trace";
 import { createDiagnosticRoundBuffer, nextDiagnosticOrder, type DiagnosticRoundHandle } from "./diagnostic-round-buffer";
 
-export const PREFIX_ROUND_LIMIT = 5;
+export const PREFIX_ROUND_LIMIT = 10;
 export const OPUS_ROUND_LIMIT = 10;
 const PREFIX_BODY_BUDGET = 8_000_000;
 type ComparisonBasis = "previous_initial" | "round_initial" | "previous_unclassified" | "manual";

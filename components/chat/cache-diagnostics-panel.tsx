@@ -62,6 +62,13 @@ function downloadJson(category: string, data: unknown) {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+function PrefixSummary({ item, first = false }: { item: CacheSnapshot; first?: boolean }) {
+    return <>
+        <span className="block pl-4">{first && "首个样本 · "}{prefixResult(item)}</span>
+        <span className="block pl-4">缓存读取 {item.response?.cachedTokens ?? "未知"} · 输入 {item.response?.inputTokens ?? "未知"} token</span>
+    </>;
+}
+
 function PrefixEntry({ item, available, focused, heading, onOpenRequest, readOnly }: {
     readOnly: boolean; item: CacheSnapshot; available: CacheSnapshot[]; focused: boolean; heading?: ReactNode; onOpenRequest?: (round: string, request: string) => void;
 }) {
@@ -70,7 +77,7 @@ function PrefixEntry({ item, available, focused, heading, onOpenRequest, readOnl
     const difference = item.difference;
     return <details data-record={`prefix:${item.id}`} open={focused || undefined} className="chat-diagnostics-entry">
         <summary>{heading ?? `请求 ${item.requestNumber ?? "—"} · ${formatCacheRequestSource(item.source)}`}
-            <span className="block pl-4">{prefixResult(item)}</span></summary>
+            <PrefixSummary item={item} /></summary>
         {difference?.messageIndex !== undefined && <p className="whitespace-pre-wrap break-words">{item.summary}</p>}
         {difference?.messageIndex === undefined && item.summary && <p>{item.summary}</p>}
         {difference && difference.messageIndex !== undefined &&
@@ -95,7 +102,6 @@ function PrefixEntry({ item, available, focused, heading, onOpenRequest, readOnl
             <p>{formatCacheRequestSource(item.source)}{item.trigger && ` · ${originLabel[item.trigger]}`}{item.model && ` · ${item.model}`}</p>
             <p className="break-words">请求编号 {item.id}</p>
             {item.previousRequestId && <p className="break-words">{describeCacheComparison(item)} · {item.previousRequestId}</p>}
-            <p>缓存读取 {item.response?.cachedTokens ?? "未知"} · 输入 {item.response?.inputTokens ?? "未知"} token</p>
         </details>
         {onOpenRequest && item.diagnosticRoundId &&
             <button className="ui-btn" type="button" onClick={() => onOpenRequest(item.diagnosticRoundId!, item.id)}>查看该请求</button>}
@@ -281,7 +287,7 @@ export function CacheDiagnosticsPanel({ roundIds, roundOnly = false, focusReques
                     focused={first.id === focusRequestId} heading={heading} onOpenRequest={onOpenRequest} />;
                 return <details key={group.round} className="chat-diagnostics-entry"
                     open={group.entries.some(item => item.id === focusRequestId) || undefined}>
-                    <summary>{heading}<span className="block pl-4">首个样本 · {prefixResult(first)}</span></summary>
+                    <summary>{heading}<PrefixSummary item={first} first /></summary>
                     {group.entries.map(item => <PrefixEntry readOnly={readOnly} key={item.id} item={item} available={state.snapshots}
                         focused={item.id === focusRequestId} onOpenRequest={onOpenRequest} />)}
                 </details>;
