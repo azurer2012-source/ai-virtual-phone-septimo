@@ -4382,7 +4382,7 @@ export function ChatRoom({ session, onBack, onDeleted, diagnosticTarget, onDiagn
                     thinkingTag: result.thinkingTag,
                 });
                 trace?.linkOutput(saved.id);
-                historyJob.saved?.();
+                historyJob.saved?.(saved.id);
                 setOfflineTurns(prev => [...prev, saved]);
                 if (!session.isGroup) queueCalendarSync(session.contactId, "offline:" + session.id,
                     () => offlineLines(loadChatOfflineTurns(session.id)));
@@ -4550,7 +4550,7 @@ export function ChatRoom({ session, onBack, onDeleted, diagnosticTarget, onDiagn
                 thinkingTag: result.thinkingTag,
             });
             trace?.linkOutput(saved.id);
-            historyJob.saved?.();
+            historyJob.saved?.(saved.id);
             setOfflineTurns([...baseTurns, saved]);
             if (!session.isGroup) queueCalendarSync(session.contactId, "offline:" + session.id,
                 () => offlineLines(loadChatOfflineTurns(session.id)));

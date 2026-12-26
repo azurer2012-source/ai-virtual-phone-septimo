@@ -20,6 +20,7 @@ export type MemoryConfig = {
     summarizationMode?: "events" | "time";
     timeSummarizationPrompt?: string;
     historyCache?: boolean;
+    argonHistoryWindow?: boolean;
     historyOnlineGrowth?: number;
     historyOfflineGrowth?: number;
     historyObserve?: boolean;

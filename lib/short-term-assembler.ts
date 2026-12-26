@@ -1192,6 +1192,7 @@ export function prepareShortTermContext(
     const baseline = buildSlice(startIdx);
     if (options?.draft) {
         const selected = chooseStart(options.draft, pool, history, startIdx);
+        if (options.draft.implicit) return options.draft.proposed && selected !== startIdx ? buildSlice(selected) : baseline;
         if (selected !== startIdx && options.draft.end) options.alternative?.(buildSlice(selected));
     }
     return baseline;

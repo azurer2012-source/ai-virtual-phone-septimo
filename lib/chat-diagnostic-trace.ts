@@ -203,6 +203,7 @@ export function startChatDiagnostic(id: string, sessionId: string, mode: Diagnos
         inputIds: [...new Set(inputIds)], outputIds: [], retries: [], steps: [] };
     if (options) round.proactive = { ...options.proactive };
     let lastRequest: string | undefined;
+    let historyPolicy: string | undefined;
     let captureMemory: ReturnType<typeof memoryCapture> | undefined;
     let requestCount = 0;
     const order = nextDiagnosticOrder();
@@ -227,7 +228,7 @@ export function startChatDiagnostic(id: string, sessionId: string, mode: Diagnos
     const startStep = (kind: DiagnosticStep["kind"], cachePolicy?: string) => {
         const step: DiagnosticStep = {
             id: crypto.randomUUID(), kind, at: Date.now(),
-            ...(kind === "tool" ? { sourceId: lastRequest } : { consumes: [...unsubmitted], cachePolicy }),
+            ...(kind === "tool" ? { sourceId: lastRequest } : { consumes: [...unsubmitted], cachePolicy: cachePolicy ?? historyPolicy }),
         };
         const requestSource: DiagnosticRequestSource | undefined = kind === "request" ? {
             mode,
@@ -290,6 +291,7 @@ export function startChatDiagnostic(id: string, sessionId: string, mode: Diagnos
             else finishListeners.add(listener);
         },
         startStep,
+        setHistoryPolicy(value: string) { historyPolicy = value; },
         setMemoryCapture(capture: ReturnType<typeof memoryCapture>) {
             captureMemory = capture;
         },

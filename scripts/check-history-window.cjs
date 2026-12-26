@@ -451,3 +451,88 @@ for (const offline of [false,true]) {
     }
 }
 console.log("PASS memory-inside-A reproduces known validation_pause in online/offline; pause preserved");
+
+// Argon uses the same history budget, without the Opus API contract or ledger.
+{
+    const { beginArgonWindow, isVertexArgon } = require('../lib/argon-window.ts');
+    const { buildOfflinePromptHistory } = require('../lib/offline-prompt-builder.ts');
+    const cfg = { provider:'Custom', baseUrl:'https://example.invalid/api/vertex/v1',
+        defaultModel:'google/gemini-4-argon', apiKey:'mock', enableNativeTools:true };
+    assert.ok(isVertexArgon(cfg));
+    assert.ok(!isVertexArgon({...cfg,provider:'OpenRouter'}));
+    assert.ok(!isVertexArgon({...cfg,baseUrl:'https://example.invalid/v1'}));
+    assert.ok(!isVertexArgon({...cfg,defaultModel:'google/gemini-4-carbon'}));
+    const run = (scope, rows, offline=false, growth=4) => {
+        const job={};
+        const {draft,history:source}=beginArgonWindow(job,[scope],1,offline,5,growth,rows);
+        const pool=source.map((_,msgIdx)=>({kind:'history',msgIdx,tokens:1}));
+        const start=chooseStart(draft,pool,source,Math.max(0,rows.length-5));
+        const messages=prepare(source.slice(start),offline,false,{separateRuntimeContext:true});
+        const request=buildProviderRequest(cfg,preset,messages);
+        assert.equal(request.opusRound,undefined);
+        assert.ok(!JSON.stringify(request.body).includes('cache_control'));
+        return {start, source, draft, job, wire:request.body.messages};
+    };
+    for(const offline of [false,true]){
+        const budget=offline?42:30;
+        const initialCount=budget/6;
+        for(const extra of [0,2,4]){
+            const job={}, rows=history(initialCount+extra);
+            const {draft,history:source}=beginArgonWindow(job,['argon-timeline'],1,offline,budget,12,rows);
+            const options={history:source,offlineMode:offline,includeNativeToolHistory:true};
+            const baseline=prepareShortTermContext('c','chat',options);
+            const selected=prepareShortTermContext('c','chat',{...options,draft});
+            assert.equal(baseline.truncatedHistory.length,initialCount);
+            assert.deepEqual(selected.truncatedHistory.map(m=>m.id),rows.slice(extra===4?4:0).map(m=>m.id));
+            assert.equal(!!draft.keep,extra===2);
+            job.saved();
+        }
+        const first=run('group',history(5),offline);
+        assert.equal(first.start,0);
+        assert.equal(first.draft.keep,undefined);
+        first.job.saved();
+        const next=run('group',history(7),offline);
+        assert.equal(next.start,0);
+        assert.ok(next.draft.keep);
+        assert.deepEqual(next.wire.slice(0,first.wire.length-1),first.wire.slice(0,-1));
+        next.job.saved();
+        assert.equal(run('group',history(9),offline).start,0);
+        const over=run('group',history(11),offline);
+        assert.equal(over.start,6);
+        // Unsaved requests must not move the previously committed start.
+        assert.equal(run('group',history(7),offline).start,0);
+        const edit=history(7);edit[2].content='corrected';
+        assert.ok(JSON.stringify(run('group',edit,offline).wire).includes('corrected'));
+        const removed=run('group',history(9).slice(2),offline);
+        assert.equal(removed.start,2);
+        assert.ok(!JSON.stringify(removed.wire).includes('item0'));
+        assert.equal(run('group',history(7),offline,0).start,2);
+    }
+    const inputs=prepare(history(5),false,false,{separateRuntimeContext:true});
+    const options={tools:[{name:'hold',description:'hold',parameters:{type:'object',properties:{}}}]};
+    const original=buildProviderRequest(cfg,preset,inputs,options).body;
+    const continued=buildProviderRequest(cfg,preset,[...inputs,
+        {role:'assistant',content:'',toolCalls:[{id:'t',name:'hold',args:{}}]},
+        {role:'tool',toolCallId:'t',name:'hold',content:'ok'}],options).body;
+    assert.deepEqual(continued.messages.slice(0,-2),original.messages);
+    assert.deepEqual(continued.tools,original.tools);
+    assert.equal(continued.messages.at(-1).tool_call_id,'t');
+    assert.equal(continued.messages.at(-2).tool_calls[0].id,'t');
+    assert.ok(!JSON.stringify(continued).includes('cache_control'));
+    const orphan=history(5);
+    orphan[1].nativeToolCalls=[{id:'t',name:'hold',args:{}}];
+    assert.equal(run('orphan',orphan).draft.proposed,undefined);
+    const session={id:'offline'};
+    const pending=buildOfflinePromptHistory(session,[],'question');
+    pending[0].createdAt='2026-12-07T08:29:00.000Z';
+    run('timestamp',pending,true).job.saved('turn');
+    const saved=buildOfflinePromptHistory(session,[{id:'turn',createdAt:'2026-12-07T08:30:30.000Z',
+        userContent:'question',assistantContent:'answer',summary:'summary'}],'another');
+    const next=run('timestamp',saved,true);
+    assert.ok(next.draft.keep);
+    assert.equal(next.source[0].createdAt,pending[0].createdAt);
+    assert.notEqual(saved[0].createdAt,pending[0].createdAt);
+    assert.ok(!localStorage.getItem(next.draft.key).includes('question'));
+    assert.equal(run('another',saved,true).source[0].createdAt,saved[0].createdAt);
+    console.log('PASS Argon growth, cap, failure, edits, isolation, offline time and plain compatible payload');
+}

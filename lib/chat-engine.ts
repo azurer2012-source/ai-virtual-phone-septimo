@@ -353,6 +353,7 @@ export type DebugPromptRequestOptions = {
 
 import { proactiveApi } from "./proactive-api";
 import { beginWindow, type WindowJob } from "./history-window";
+import { beginArgonWindow, describeArgonWindow, isVertexArgon } from "./argon-window";
 type ChatPromptBuildOptions = {
     historyJob?: WindowJob;
     trace?: ChatDiagnosticTrace;
@@ -1960,16 +1961,24 @@ export async function buildChatPromptMessages(
             [preset?.id, preset?.updatedAt, preset?.opusOnlineEnd, preset?.opusOfflineEnd, config.opusEffort],
             isOfflineMode ? "线下" : "线上", h, g, active, !!memConfig.historyObserve, chatConfig.opusRound) : undefined;
     if (draft) chatConfig.historyDraft = () => draft;
+    const argon = memConfig.argonHistoryWindow && h > 0 && g > 0 && options?.historyJob &&
+        resolvedAppId === "chat" && !session.isGroup && !promptProfile && !attachedImages?.length &&
+        !options.trace?.proactiveKind && !options.appTags?.some(tag => tag === "followup" || tag === "idle_wake") &&
+        isVertexArgon(config)
+        ? beginArgonWindow(options.historyJob, [userIdentity?.id, character.id, session.id, config.id, config.baseUrl],
+            [preset?.id, preset?.updatedAt, memConfig.shortTermAllowedSources], isOfflineMode, h, g, historyForPrompt)
+        : undefined;
     let alternate: ReturnType<typeof prepareShortTermContext> | undefined;
     const { recentBlocks, truncatedHistory, wbActivationContext, unifiedRecentItems } = prepareShortTermContext(character.id, resolvedAppId, {
-        draft, alternative: value => { alternate = value; },
-        history: historyForPrompt,
+        draft: argon?.draft ?? draft, alternative: value => { alternate = value; },
+        history: argon?.history ?? historyForPrompt,
         offlineMode: isOfflineMode,
         includeDirectChatEntries: isOfflineMode,
         includeNativeToolHistory: usesNativeActions,
         excludeOfflineSessionId: options?.excludeOfflineSessionId,
         promptTimestampOptions,
     });
+    if (argon) options?.trace?.setHistoryPolicy?.(describeArgonWindow(argon.draft));
     const promptHistory = applyVisionImagePromptLimit(
         truncatedHistory.map(msg => ({ ...msg })),
         session.visionImagePromptLimit,
@@ -2031,8 +2040,9 @@ export async function buildChatPromptMessages(
         appTags: effectiveAppTags,
         initialStateValues: getLatestCharacterStateValues(character.id),
         privateSchedule,
-        separateRuntimeContext: resolvedAppId === "chat" && !session.isGroup && session.separateRuntimeContext === true,
-        runtimeTimeEnabled: session.runtimeTimeEnabled !== false,
+        separateRuntimeContext: resolvedAppId === "chat" && !session.isGroup &&
+            (session.separateRuntimeContext === true || !!argon?.draft.proposed),
+        runtimeTimeEnabled: session.separateRuntimeContext !== true || session.runtimeTimeEnabled !== false,
         followUpCount: options?.followUpCount,
         followUpDelay: options?.followUpDelay,
         timedWakeElapsedMinutes: options?.timedWakeElapsedMinutes,

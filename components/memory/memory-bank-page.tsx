@@ -201,18 +201,26 @@ function HistoryOptions({ config, save }: { config: MemoryConfig; save: (c: Memo
             <summary className="menu-item list-none [&::-webkit-details-marker]:hidden">
                 <MemorySettingsIcon icon={Zap} color={BINDING_ACCENTS.voice} />
                 <span className="menu-label-group">
-                    <span className="menu-label">Claude 历史缓存优化</span>
-                    <span className="menu-desc">{config.historyCache ? "历史缓存 B 已开启" : "历史缓存 B 已关闭"} · 诊断{config.historyObserve ? "已开启" : "已关闭"}</span>
+                    <span className="menu-label">历史缓存优化</span>
+                    <span className="menu-desc">Claude B {config.historyCache ? "已开启" : "已关闭"} · Argon {config.argonHistoryWindow ? "已开启" : "已关闭"} · 诊断{config.historyObserve ? "已开启" : "已关闭"}</span>
                 </span>
                 <ChevronRight size={18} className="menu-right shrink-0 transition-transform group-open:rotate-90" />
             </summary>
             <label className="menu-item">
                 <MemorySettingsIcon icon={Archive} color={BINDING_ACCENTS.memory} />
                 <span className="menu-label-group">
-                    <span className="menu-label">启用历史缓存 B</span>
+                    <span className="menu-label">Claude 历史缓存 B</span>
                     <span className="menu-desc">（仅在 OpenRouter 固定 Anthropic 官渠的 Opus 5.5 私聊中生效）需开启 1 小时固定缓存。首次建立和重建历史缓存 B 会产生写入费。</span>
                 </span>
                 <Toggle checked={!!config.historyCache} onChange={historyCache => save({ ...config, historyCache })} />
+            </label>
+            <label className="menu-item">
+                <MemorySettingsIcon icon={Zap} color={BINDING_ACCENTS.voice} />
+                <span className="menu-label-group">
+                    <span className="menu-label">Argon 阶梯窗口（试用）</span>
+                    <span className="menu-desc">仅 Vertex Argon 私聊。实时资料放到末尾，历史超限再裁剪。与 Claude 共用下方额外空间，未命中时输入费可能增加。</span>
+                </span>
+                <Toggle checked={!!config.argonHistoryWindow} onChange={argonHistoryWindow => save({ ...config, argonHistoryWindow })} />
             </label>
             {(["historyOnlineGrowth", "historyOfflineGrowth"] as const).map(key => {
                 const offline = key === "historyOfflineGrowth";
@@ -227,7 +235,7 @@ function HistoryOptions({ config, save }: { config: MemoryConfig; save: (c: Memo
                 <MemorySettingsIcon icon={Search} color={BINDING_ACCENTS.embedding} />
                 <span className="menu-label-group">
                     <span className="menu-label">历史诊断</span>
-                    <span className="menu-desc">在后台记录查看缓存周期变化和各类内容长度。可单独开启，不改变请求。</span>
+                    <span className="menu-desc">在后台记录查看 Claude 缓存周期和内容长度。Argon 窗口状态见本轮诊断中的模型请求。</span>
                 </span>
                 <Toggle checked={!!config.historyObserve} onChange={historyObserve => save({ ...config, historyObserve })} />
             </label>

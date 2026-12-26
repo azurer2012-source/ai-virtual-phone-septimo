@@ -3,7 +3,7 @@ import type { LlmRequestMessage } from "./llm-provider-adapter";
 
 type Item = { tokens: number } & ({ kind: "entry"; sourceTag: string; entryId: string; length?: number } | { kind: "history"; msgIdx: number });
 type Anchor = { start: string; end: string; digest: string[]; version: string; writes: number; round: string; at: number;
-    cycleId?: string; cycleStartedAt?: number };
+    cycleId?: string; cycleStartedAt?: number; offlineTimes?: Record<string, string> };
 export type HistoryWindowDiagnostic = {
     state: "built" | "rebuilt" | "reused" | "paused" | "observing" | "unavailable" | "disabled";
     reason?: "first" | "limit" | "settings" | "rewrite_pause" | "validation_pause" | "validation" | "not_enabled";
@@ -11,7 +11,7 @@ export type HistoryWindowDiagnostic = {
     cycleStartedAt?: number;
     windowSummary?: string;
 };
-export type WindowJob = { saved?: () => void };
+export type WindowJob = { saved?: (offlineTurnId?: string) => void };
 type Wire = { role: string; content: unknown; tool_calls?: unknown };
 type Draft = {
     key: string; version: string; mode: string; budget: number; growth: number; enabled: boolean;
@@ -21,12 +21,13 @@ type Draft = {
     alternative?: LlmRequestMessage[]; original?: LlmRequestMessage[];
     stats?: string; sent?: LlmRequestMessage[]; first?: string[];
     diagnostic?: HistoryWindowDiagnostic;
+    implicit?: boolean;
 };
 const latest = new Map<string, string>();
 const observed = new Map<string, string[]>();
 const prefix = "float.history.v1.";
 // Local change detector only. Never used for authentication or sent to the provider.
-function fingerprint(value: unknown) {
+export function fingerprint(value: unknown) {
     const text = JSON.stringify(value) ?? "";
     let a = 2166136261, b = 5381;
     for (let i = 0; i < text.length; i++) {
@@ -105,7 +106,7 @@ job, key, old, version: fingerprint([version, budget, growth]), mode, budget, gr
                     localStorage.setItem(key, JSON.stringify(d.proposed));
                     localStorage.removeItem(guardPrefix + key);
                     if (d.proposed.writes >= 2) notifyPause();
-                } else if (d.failed) {
+                } else if (d.failed && !d.implicit) {
                     // Keep the last verified IDs and hashes for one retry, never replay saved text.
                     localStorage.setItem(guardPrefix + key, JSON.stringify({
                         count: failures(key) + 1, at: Date.now()
@@ -134,8 +135,10 @@ export function chooseStart(d: Draft, pool: Item[], history: ChatMessage[], base
     let start = base;
     if (d.enabled && old?.version === d.version) {
         const at = ids.indexOf(old.start);
-        if (at < 0 || !ids.includes(old.end)) { d.failed = true; return skip("历史锚点已删除或隐藏") }
-        if (sum(at) <= d.budget + d.growth) {
+        if (at < 0 || !ids.includes(old.end)) {
+            if (!d.implicit) { d.failed = true; return skip("历史锚点已删除或隐藏") }
+            d.reason = "历史起点变化，重新选取";
+        } else if (sum(at) <= d.budget + d.growth) {
             start = at; d.keep = true;
         } else d.reason = "超过上限，开始新缓存周期";
     } else d.reason = old ? "设置变化，重选历史范围" : "首次建立历史缓存";
@@ -151,6 +154,11 @@ export function chooseStart(d: Draft, pool: Item[], history: ChatMessage[], base
         while (previous >= 0 && !msg(previous)) previous--;
         return msg(previous)?.role !== "user";
     };
+    if (d.implicit && d.keep && !safe(start)) {
+        d.keep = false;
+        d.reason = "原起点不再是完整对话边界";
+        start = base;
+    }
     if (!d.keep && d.enabled) {
         while (start > 0 && !safe(start)) start--;
         if (sum(start) > d.budget + d.growth) {
@@ -175,6 +183,13 @@ export function chooseStart(d: Draft, pool: Item[], history: ChatMessage[], base
             !m.nativeToolCalls?.length && m.content?.trim() && !m.isRetracted) d.end = d.ids[i];
     }
     if (pending.size) { d.end = undefined; return skip("工具链未闭合") }
+    // Implicit caching needs a stable start only, never a Claude breakpoint.
+    if (d.implicit) {
+        if (!chats.length || d.size > d.budget + d.growth) return skip("没有可用的历史范围");
+        d.proposed = { start: ids[start], end: ids[start], version: d.version, digest: [],
+            writes: 0, at: Date.now(), round: d.round };
+        return start;
+    }
     if (d.keep) {
         d.end = old?.end;
         if (d.ids.indexOf(d.end ?? "") >= chats.length - 1) {

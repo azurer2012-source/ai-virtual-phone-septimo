@@ -330,6 +330,7 @@ window.onerror = message => finish("FAIL " + message);
     all.blocks.add(block);
     const online=startChatDiagnostic("memory-online","A","online",[]);
     const offline=startChatDiagnostic("memory-offline","B","offline",[]);
+    online.setHistoryPolicy("Argon 线上 · 沿用历史起点");
     online.setMemoryCapture(memoryCapture(all,core));
     offline.setMemoryCapture(memoryCapture(newest,core));
     const wireMemory={messages:[{role:"system",content:block},{role:"system",content:block}]};
@@ -349,6 +350,9 @@ window.onerror = message => finish("FAIL " + message);
     const memoryRows=await loadChatDiagnostics("A");
     check(memoryRows.find(row=>row.id==="memory-regenerated").steps[0].memory.long.selected===0,"regeneration mixed memory selection");
     const saved=memoryRows.find(row=>row.id==="memory-online").steps;
+    check(saved[0].cachePolicy==="Argon 线上 · 沿用历史起点" && saved[2].cachePolicy===saved[0].cachePolicy &&
+        !saved[1].cachePolicy && !memoryRows.find(row=>row.id==="memory-regenerated").steps[0].cachePolicy,
+        "Argon window label must stay with model requests in the same round");
     entries[0].content="edited";
     check(saved[0].memory.long.injection==="included" && saved[0].memory.long.selected===3 &&
         saved[0].memory.core.injection==="absent" && saved[2].memory.long.injection==="unknown" &&
