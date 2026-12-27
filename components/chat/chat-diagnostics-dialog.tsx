@@ -517,7 +517,7 @@ export function ChatDiagnosticsDialog({ inline = false, away = false, sessionId,
         const source = { weekly: "每周自主计划", manual: "手动补全", online: "线上私聊", offline: "线下私聊" }[task.trigger];
         const result = {
             running: unconfirmed(task) ? "结果未确认" : "更新中", added: "新增 " + task.count + " 项",
-            moved: "已改期", cancelled: "已取消一项", unchanged: "无需变更", protected: "保留已有安排",
+            updated: "已更新 " + task.count + " 项", moved: "已改期", cancelled: "已取消一项", unchanged: "无需变更", protected: "保留已有安排",
             stale: "状态已变化，未写入", invalid: "返回内容未通过校验", failed: "更新失败", missing_api: "未配置可用的日历 API",
         }[task.state];
         const author = loadCharacters().find(c => c.id === task.characterId)?.name || "角色不可用";
@@ -527,6 +527,7 @@ export function ChatDiagnosticsDialog({ inline = false, away = false, sessionId,
                 日历 · {source} · {result}
                 {contextLine(author, task.at)}
             </summary>
+            {task.reason && <p>触发原因 · {task.reason}</p>}
             {task.week && <p>周起始日 {task.week}</p>}
             {task.requestId ? <><p>请求编号 {task.requestId}</p>
                 <button type="button" className="ui-btn" onClick={event => {

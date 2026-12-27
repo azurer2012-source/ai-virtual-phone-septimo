@@ -371,11 +371,12 @@ export type CalendarTask = {
     at: number;
     characterId: string;
     trigger: "weekly" | "manual" | "online" | "offline";
-    state: "running" | "added" | "moved" | "cancelled" | "unchanged" | "stale" | "invalid" | "failed" | "missing_api" | "protected";
+    state: "running" | "added" | "moved" | "cancelled" | "updated" | "unchanged" | "stale" | "invalid" | "failed" | "missing_api" | "protected";
     count?: number;
     requestId?: string;
     http?: number;
     week?: string;
+    reason?: string;
 };
 
 export function loadCalendarTasks(): Promise<CalendarTask[]> {
@@ -383,8 +384,8 @@ export function loadCalendarTasks(): Promise<CalendarTask[]> {
 }
 
 export async function trackCalendarTask<T>(characterId: string, trigger: CalendarTask["trigger"],
-    run: (task: CalendarTask) => Promise<T>, week?: string): Promise<T> {
-    const task: CalendarTask = { id: "calendar-" + crypto.randomUUID(), characterId, at: Date.now(), trigger, week, state: "running" };
+    run: (task: CalendarTask) => Promise<T>, week?: string, reason?: string): Promise<T> {
+    const task: CalendarTask = { id: "calendar-" + crypto.randomUUID(), characterId, at: Date.now(), trigger, week, reason, state: "running" };
     saveBackgroundTask("calendarTasks", "at", { ...task });
     try {
         return await run(task);

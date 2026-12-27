@@ -3132,7 +3132,8 @@ export function ChatRoom({ session, onBack, onDeleted, diagnosticTarget, onDiagn
             await Promise.allSettled(imageReplacementTasks);
             throwIfGenerationStopped(options);
         }
-        if (!session.isGroup) queueCalendarSync(session.contactId, "online:" + session.id, () => {
+        if (!session.isGroup) queueCalendarSync(session.contactId, "online:" + session.id, wide => {
+            if (wide) return onlineLines(loadChatMessages(session.id, 240), 120);
             const messages = loadChatMessages(session.id, 24);
             const lines = onlineLines(messages);
             return messages.some(m => m.id === lines.at(-1)?.id && m.responseBatchId === responseBatchId) ? lines : [];
@@ -4385,7 +4386,7 @@ export function ChatRoom({ session, onBack, onDeleted, diagnosticTarget, onDiagn
                 historyJob.saved?.(saved.id);
                 setOfflineTurns(prev => [...prev, saved]);
                 if (!session.isGroup) queueCalendarSync(session.contactId, "offline:" + session.id,
-                    () => offlineLines(loadChatOfflineTurns(session.id)));
+                    wide => offlineLines(loadChatOfflineTurns(session.id), wide ? 60 : 3));
             } catch (error: any) {
                 diagnosticFailed = true;
                 if (!isCurrentOfflineRun() || isAbortLikeError(error)) return;
@@ -4553,7 +4554,7 @@ export function ChatRoom({ session, onBack, onDeleted, diagnosticTarget, onDiagn
             historyJob.saved?.(saved.id);
             setOfflineTurns([...baseTurns, saved]);
             if (!session.isGroup) queueCalendarSync(session.contactId, "offline:" + session.id,
-                () => offlineLines(loadChatOfflineTurns(session.id)));
+                wide => offlineLines(loadChatOfflineTurns(session.id), wide ? 60 : 3));
         } catch (error: any) {
             diagnosticFailed = true;
             if (!isCurrentOfflineRun() || isAbortLikeError(error)) return;

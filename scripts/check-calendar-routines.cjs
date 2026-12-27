@@ -186,39 +186,103 @@ async function chatChanges() {
     resolveBinding(_, id, app) { assert.equal(id,"actor"); assert.equal(app,"calendar"); return {apiConfigId:"bound"}; },
     loadApiConfigs: () => [{id:"other"},{id:"bound"}],
   });
-  let requests = 0;
+  let requests = 0, payload, reason;
+  let answer = { ...change, date:"2026-12-26", quote:"周六七点见" };
   mock("chat-engine", { sendLLMRequest: async (api,preset,messages,regexes,meta,options) => {
     assert.equal(api.id,"bound");
     assert.equal(options.appId,"calendar");
     assert.equal(messages.length,2);
     assert(!messages[1].content.includes("secret"));
     requests++;
-    return JSON.stringify({...change, date:"2026-12-26", quote:"周六七点见"});
+    payload = JSON.parse(messages[1].content);
+    reason = options.backgroundTask.reason;
+    return JSON.stringify(answer);
   }});
   const { queueCalendarSync } = require("../lib/calendar-chat-sync");
   const turns = onlineLines([{role:"user",id:"u",content:"周六一起读诗吧",rawResponseText:"secret"},
     {role:"assistant",id:"a",content:"好，周六七点见",reasoningText:"secret"}]);
-  const timers = new Set();
+  let now = 0;
+  const timers = new Map();
   const original = { setTimeout, clearTimeout };
-  global.setTimeout = (fn, ms) => { assert.equal(ms,15000); timers.add(fn); return fn; };
+  const minute = 60000;
+  const tick = async ms => {
+    const end = now + ms;
+    while (timers.size) {
+      const [fn, at] = [...timers].sort((a,b)=>a[1]-b[1])[0];
+      if (at > end) break;
+      timers.delete(fn);
+      now = at;
+      await fn();
+    }
+    now = end;
+  };
+  const enqueue = (user, reply, channel = "online:test") => {
+    const id = String(turns.length);
+    turns.push({role:"user",id:"u"+id,text:user},{role:"assistant",id:"a"+id,text:reply});
+    queueCalendarSync("actor", channel, () => turns);
+  };
+  global.setTimeout = (fn, ms) => { timers.set(fn,now+ms); return fn; };
   global.clearTimeout = fn => timers.delete(fn);
+  Date.now = () => now;
   try {
     queueCalendarSync("actor", "online:test", () => turns);
     queueCalendarSync("actor", "online:test", () => turns);
-    assert.equal(timers.size,1);
-    [...timers][0]();
-    await new Promise(resolve => setImmediate(resolve));
+    await tick(4*minute);
+    assert.equal(requests,0);
+    await tick(minute);
     assert.equal(requests,1);
+    assert.match(reason,/七点.*读诗|七点.*一起/);
     assert.equal(read("2026-12-26")[0].source,"appointment");
-    timers.clear();
-    queueCalendarSync("actor", "online:test", () => turns);
-    config = "{}";
-    [...timers][0]();
-    await new Promise(resolve => setImmediate(resolve));
+    for (const text of ["今天我会早点睡","今晚一起读诗吧","我记得你今天说过这句话","今天准备做什么呀","一切照旧","取消订阅"]) enqueue(text,"嗯。");
+    assert.equal(timers.size,0);
+    enqueue("周日晚上九点一起读诗吧","周日九点见");
+    for(let i=0;i<15;i++) enqueue("普通闲聊","嗯。");
+    enqueue("周一晚上八点一起看电影","周一八点见");
+    answer = [{...change,startTime:"21:00",endTime:"22:00",quote:"周日九点见"},{...change,date:"2026-12-28",startTime:"20:00",endTime:"21:00",title:"看电影",quote:"周一八点见"}];
+    await tick(29*minute);
     assert.equal(requests,1);
-  } finally { Object.assign(global,original); }
+    await tick(minute);
+    assert.equal(requests,2);
+    assert.equal(read(change.date).some(i=>i.source==="appointment"),true);
+    assert.equal(read("2026-12-28").some(i=>i.title==="看电影"),true);
+    assert(payload.chat.length<=8);
+    assert(payload.chat.filter(m=>m.text==="普通闲聊").every(m=>!m.new));
+    assert.equal(read(change.date).find(i=>i.startTime==="19:00").source,"manual");
+    answer = null;
+    enqueue("取消读诗","好的，取消了","offline:test");
+    await tick(15000);
+    assert.equal(requests,3);
+    assert.match(reason,/取消/);
+    enqueue("明天晚上八点一起开会","明天八点见");
+    await tick(29*minute);
+    assert.equal(requests,3);
+    await tick(minute);
+    assert.equal(requests,4);
+    enqueue("周三九点一起开会","好");
+    await tick(59*minute);
+    assert.equal(requests,4);
+    await tick(minute);
+    assert.equal(requests,5);
+    enqueue("周三十点一起开会","好");
+    await tick(119*minute);
+    assert.equal(requests,5);
+    await tick(minute);
+    assert.equal(requests,6);
+    enqueue("读诗改到周四","改到周四九点");
+    turns.pop();
+    await tick(15000);
+    assert.equal(requests,6);
+    enqueue("明天晚上八点见","不见不散");
+    assert.equal(timers.size,1);
+    require("../lib/calendar-chat-sync").clearCalendarSync("actor");
+    assert.equal(timers.size,0);
+    enqueue("周四十点一起开会","好");
+    config = "{}";
+    await tick(125*minute);
+    assert.equal(requests,6);
+  } finally { Object.assign(global,original); delete Date.now; }
   await weekly();
-  console.log("PASS chat opt-in, filtering, add, duplicate, cross-week move, cancel, weekly refresh, single occurrence, manual and concurrent edits, debounce, API binding and disable");
+  console.log("PASS chat opt-in, filtering, add, duplicate, cross-week move, cancel, weekly refresh, single occurrence, manual and concurrent edits, 5-minute batching, multiple appointments, shared 30/60/120-minute cooldown, urgent changes, retraction, reasons, API binding and disable");
 }
 async function weekly() {
   const lib = name => require.cache[require.resolve("../lib/" + name)].exports;

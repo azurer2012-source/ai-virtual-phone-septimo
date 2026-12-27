@@ -1,5 +1,6 @@
 "use client";
 
+import { clearCalendarSync } from "@/lib/calendar-chat-sync";
 import { useEffect, useMemo, useState } from "react";
 import { Bot, CalendarDays, Check, ChevronLeft, HeartPulse, Plus, Trash2, Wand2, X } from "lucide-react";
 import { Avatar } from "./ui/primitives";
@@ -904,7 +905,7 @@ export function PhoneCalendarApp({
                 ? <>停止为 <strong>{selectedOwner.name}</strong> 执行{autoLabel}，已有安排会保留。</>
                 : autoConfirm === "weeklyOwners"
                 ? <>开启后立即检查本周。以后每周首次打开 Float 时，<strong>{selectedOwner.name}</strong> 会根据兴趣和近期经历安排自己的事。使用日历 API，可能产生费用。</>
-                : <>与 <strong>{selectedOwner.name}</strong> 的线上或线下私聊出现约定、改期或取消线索时，会将近期对话片段发送给日历绑定的 API，可能产生费用。只调整相关事项，手动安排保留。</>}
+                : <>与 <strong>{selectedOwner.name}</strong> 的线上或线下私聊出现约定、改期或取消线索时，会将近期对话片段发送给日历绑定的 API，可能产生费用。普通约定等 5 分钟合并检查，间隔至少 30 分钟。明确改期或取消优先处理，手动安排保留。</>}
             </div>
             <div className="calendar-confirm-footer">
               <button type="button" className="calendar-block-btn" data-variant="ghost" onClick={() => setAutoConfirm(null)}>取消</button>
@@ -921,6 +922,7 @@ export function PhoneCalendarApp({
                   const nextConfig = { ...current, autoGenerateEnabled: false, [autoConfirm]: [...owners] };
                   setConfig(nextConfig);
                   saveCalendarConfig(nextConfig);
+                  if (!next && autoConfirm === "chatSyncOwners") clearCalendarSync(selectedOwner.ownerId);
                   setAutoConfirm(null);
                   if (next && autoConfirm === "weeklyOwners") window.dispatchEvent(new Event("calendar-weekly-enabled"));
                   onNotice?.((next ? "已开启" : "已关闭") + autoLabel);
