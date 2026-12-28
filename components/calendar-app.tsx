@@ -35,6 +35,7 @@ import {
   buildMenstrualDayMap,
   cancelFinishCurrentPeriod,
   cancelCurrentPeriodStart,
+  completePreviousAndStartPeriod,
   finishCurrentPeriod,
   deleteMenstrualRecord,
   getMenstrualSummary,
@@ -148,6 +149,7 @@ export function PhoneCalendarApp({
   const [showThemePanel, setShowThemePanel] = useState(false);
   const [showDaysPanel, setShowDaysPanel] = useState(false);
   const [showMenstrualSettings, setShowMenstrualSettings] = useState(false);
+  const [previousPeriod, setPreviousPeriod] = useState<{ start: string; end: string; next: string } | null>(null);
   const [isGenerating, setIsGenerating] = useState(false);
   const [showGenerateConfirm, setShowGenerateConfirm] = useState(false);
   const [autoConfirm, setAutoConfirm] = useState<"weeklyOwners" | "chatSyncOwners" | null>(null);
@@ -405,7 +407,7 @@ export function PhoneCalendarApp({
   };
 
   const canCancelSelectedStart = menstrualSummary.currentPeriodStartDate === selectedDate && !menstrualSummary.todayFinished;
-  const canStartSelected = !menstrualSummary.todayStarted && !menstrualSummary.isPeriodActive;
+  const canStartSelected = !menstrualSummary.todayStarted && (!menstrualSummary.isPeriodActive || menstrualSummary.canCompletePrevious);
   const canCancelSelectedFinish = menstrualSummary.todayFinished;
   const canFinishSelected =
     menstrualSummary.isPeriodActive &&
@@ -414,7 +416,9 @@ export function PhoneCalendarApp({
     !menstrualSummary.todayFinished;
 
   const cycleStateForSelected = cycleMap?.get(selectedDate) ?? null;
-  const cycleSummaryLine = cycleStateForSelected
+  const cycleSummaryLine = menstrualSummary.canCompletePrevious
+    ? `${formatSimpleDate(menstrualSummary.currentPeriodStartDate)} 起未记结束`
+    : cycleStateForSelected
     ? `周期 · ${cycleStateForSelected.label || cycleStateForSelected.shortLabel}`
     : menstrualSummary.isPeriodActive && menstrualSummary.currentPeriodStartDate
       ? `本次经期从 ${formatSimpleDate(menstrualSummary.currentPeriodStartDate)} 开始`
@@ -435,6 +439,10 @@ export function PhoneCalendarApp({
         }}>撤销来了</button>
       ) : (
         <button type="button" className="calendar-mini-btn" data-variant="primary" disabled={!canStartSelected} onClick={() => {
+          if (menstrualSummary.currentPeriodStartDate) {
+            setPreviousPeriod({ start: menstrualSummary.currentPeriodStartDate, end: "", next: selectedDate });
+            return;
+          }
           setMenstrualConfig(startCurrentPeriod(selectedDate));
           setMenstrualRecords(loadMenstrualRecords());
           onNotice?.("已记录经期来了");
@@ -444,7 +452,7 @@ export function PhoneCalendarApp({
         <button type="button" className="calendar-mini-btn" data-variant="primary" onClick={() => {
           const result = cancelFinishCurrentPeriod(selectedDate);
           if (!result.restored) {
-            onNotice?.("这一天还没有记录经期走了");
+            onNotice?.(result.config.currentPeriodStartDate ? "请先撤销当前的经期开始记录，再撤销上次结束" : "这一天还没有记录经期走了");
             return;
           }
           setMenstrualConfig(result.config);
@@ -867,6 +875,37 @@ export function PhoneCalendarApp({
         </div>
       )}
 
+      {previousPeriod && (
+        <div className="modal-overlay calendar-edit-modal-overlay" onClick={() => setPreviousPeriod(null)}>
+          <form className="calendar-edit-modal calendar-confirm-dialog" role="dialog" aria-modal="true"
+            aria-label="补记上次经期" onClick={e => e.stopPropagation()} onSubmit={e => {
+              e.preventDefault();
+              const result = completePreviousAndStartPeriod(previousPeriod.start, previousPeriod.end, previousPeriod.next);
+              setPreviousPeriod(null);
+              if (!result) {
+                refreshMenstrual();
+                onNotice?.("日期或记录有变化，未保存，请重新核对");
+                return;
+              }
+              setMenstrualConfig(result.config);
+              setMenstrualRecords(result.records);
+              onNotice?.("已补记上次结束，并记录本次开始");
+            }}>
+            <div className="calendar-confirm-title">上次经期哪天结束？</div>
+            <div className="calendar-confirm-desc">
+              上次从 <strong>{previousPeriod.start}</strong> 开始，还没记结束日期。补记后会将 <strong>{previousPeriod.next}</strong> 记为本次开始。
+            </div>
+            <input type="date" className="ui-input" aria-label="上次经期结束日期" required
+              min={previousPeriod.start} max={menstrualSummary.previousEndMax} value={previousPeriod.end}
+              onChange={e => setPreviousPeriod({ ...previousPeriod, end: e.target.value })} />
+            <div className="calendar-confirm-footer">
+              <button type="button" className="calendar-block-btn" data-variant="ghost" onClick={() => setPreviousPeriod(null)}>取消</button>
+              <button type="submit" className="calendar-block-btn" data-variant="primary"
+                disabled={!previousPeriod.end || previousPeriod.end < previousPeriod.start || previousPeriod.end >= previousPeriod.next}>确认记录</button>
+            </div>
+          </form>
+        </div>
+      )}
       {showGenerateConfirm && selectedOwner && (
         <div className="modal-overlay calendar-edit-modal-overlay" onClick={() => setShowGenerateConfirm(false)}>
           <div className="calendar-edit-modal calendar-confirm-dialog" onClick={e => e.stopPropagation()}>

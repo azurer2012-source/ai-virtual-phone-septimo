@@ -243,6 +243,16 @@ export function finishCurrentPeriod(dateText = formatIsoDate(new Date())): {
   return { config: nextConfig, records: nextRecords, saved: true };
 }
 
+export function completePreviousAndStartPeriod(previous: string, end: string, start: string) {
+  const valid = (date: string) => /^\d{4}-\d{2}-\d{2}$/.test(date) && formatIsoDate(parseIsoDate(date)) === date;
+  if (!valid(previous) || !valid(end) || !valid(start) || end < previous || end >= start ||
+      start > formatIsoDate(new Date()) || loadMenstrualConfig().currentPeriodStartDate !== previous ||
+      loadMenstrualRecords().some(record => record.endDate >= previous)) return null;
+  const result = finishCurrentPeriod(end);
+  if (!result.saved) return null;
+  return { records: result.records, config: startCurrentPeriod(start) };
+}
+
 export function cancelFinishCurrentPeriod(dateText = formatIsoDate(new Date())): {
   config: MenstrualConfig;
   records: MenstrualRecord[];
@@ -251,7 +261,7 @@ export function cancelFinishCurrentPeriod(dateText = formatIsoDate(new Date())):
   const current = loadMenstrualConfig();
   const records = loadMenstrualRecords();
   const target = records.find(record => record.endDate === dateText) ?? null;
-  if (!target) {
+  if (!target || current.currentPeriodStartDate) {
     return { config: current, records, restored: false };
   }
   const nextRecords = saveMenstrualRecords(records.filter(record => record.id !== target.id));
@@ -509,5 +519,9 @@ export function getMenstrualSummary(records: MenstrualRecord[], config: Menstrua
     todayFinished,
     currentPeriodStartDate: config.currentPeriodStartDate,
     isPeriodActive: !!config.currentPeriodStartDate,
+    previousEndMax: addDays(targetDate, -1),
+    canCompletePrevious: !!config.currentPeriodStartDate && targetDate <= today &&
+      targetDate >= addDays(config.currentPeriodStartDate, config.periodLength) &&
+      !records.some(record => record.endDate >= config.currentPeriodStartDate!),
   };
 }
