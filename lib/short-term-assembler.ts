@@ -1101,7 +1101,7 @@ export function prepareShortTermContext(
 
     // ── Unified truncation: merge entries + history by timestamp, truncate from oldest ──
     type PoolItem =
-        | { kind: "entry"; timestamp: string; tokens: number; entryId: string; sourceTag: string; length:number }
+        | { kind: "entry"; timestamp: string; tokens: number; entryId: string; sourceTag: string; length:number; direct: boolean; eventText: string }
         | { kind: "history"; timestamp: string; tokens: number; msgIdx: number };
 
     const pool: PoolItem[] = [];
@@ -1109,7 +1109,8 @@ export function prepareShortTermContext(
     for (const r of raw) {
         for (const e of r.entries) {
             entryMeta.set(e.id, { entry: e, sourceTag: r.tag });
-            pool.push({ kind: "entry", timestamp: e.timestamp, tokens: estimateTokens(e.content) + 4, entryId: e.id, sourceTag: r.tag, length:e.content.length });
+            pool.push({ kind: "entry", timestamp: e.timestamp, tokens: estimateTokens(e.content) + 4, entryId: e.id, sourceTag: r.tag, length:e.content.length,
+                eventText: e.content, direct: e.sourceApp === "chat" && e.sourceDetail === "direct" && !e.readingDiscussion });
         }
     }
     for (let i = 0; i < history.length; i++) {

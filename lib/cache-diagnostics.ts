@@ -22,6 +22,8 @@ export type CacheDifference = {
 };
 
 export type CacheSnapshot = {
+    opusRound?: string;
+    history?: import("./history-window").HistoryWindowDiagnostic;
     id: string; previousRequestId?: string; time: string; session: string; endpoint: string;
     diagnosticRoundId?: string;
     sentOrder: number;
@@ -188,7 +190,8 @@ export function captureCacheRequest(payload: LlmRequestPayload, session?: string
     const bodyText = context?.bodyText ?? JSON.stringify(payload.body);
     const bodyReleased = bodyText.length > PREFIX_BODY_BUDGET;
     const body = bodyReleased ? undefined : JSON.parse(bodyText) as Record<string, unknown>;
-    const current: CacheSnapshot = { id: requestId ?? crypto.randomUUID(), time: new Date().toISOString(), session, endpoint, body,
+    const current: CacheSnapshot = { opusRound: payload.opusRound, history: payload.opusCachePolicy?.history,
+        id: requestId ?? crypto.randomUUID(), time: new Date().toISOString(), session, endpoint, body,
         diagnosticRoundId: context?.trace?.id, requestNumber: context?.requestNumber, toolStepIds: context?.toolStepIds,
         trigger: context?.trigger, sentOrder: nextDiagnosticOrder(), model: typeof payload.body.model === "string" ? payload.body.model : undefined,
         bodyChars: bodyText.length, bodyReleased, providerKind: payload.providerKind, source,

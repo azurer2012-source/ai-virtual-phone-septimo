@@ -4500,7 +4500,7 @@ export function ChatRoom({ session, onBack, onDeleted, diagnosticTarget, onDiagn
         let diagnosticFailed = false;
 
         try {
-            const historyJob: import("@/lib/history-window").WindowJob = {};
+            const historyJob: import("@/lib/history-window").WindowJob = { retry: true };
             const history = buildOfflinePromptHistory(baseTurns, retryInput);
             const onOfflineDelta = (delta: string) => {
                 if (!isCurrentOfflineRun()) return;

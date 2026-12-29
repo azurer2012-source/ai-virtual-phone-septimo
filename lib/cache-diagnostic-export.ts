@@ -1,4 +1,4 @@
-import type { CacheSnapshot, getOpusLedger } from "./cache-diagnostics";
+import { type CacheSnapshot, getCacheDiagnostics, getOpusLedger } from "./cache-diagnostics";
 import type { ChatDiagnostic } from "./chat-diagnostic-trace";
 
 type OpusGroup = ReturnType<typeof getOpusLedger>[number];
@@ -90,6 +90,8 @@ export function exportOpusDiagnostics(groups: OpusGroup[], scope: "round" | "vis
     const requests = groups.flatMap(group => group.entries);
     const first = originOf(requests.map(item => item.time));
     const roundIds = new Set(groups.flatMap(group => group.diagnosticRoundId ? [group.diagnosticRoundId] : []));
+    const requestIds = new Set(requests.map(item => item.id));
+    const snapshots = getCacheDiagnostics().snapshots.filter(s => requestIds.has(s.id));
     const cycleStarts = new Set(requests.flatMap(item => {
         const history = item.policy?.history;
         return history?.cycleId && (history.state === "built" || history.state === "rebuilt") ? [history.cycleId] : [];
@@ -113,6 +115,7 @@ export function exportOpusDiagnostics(groups: OpusGroup[], scope: "round" | "vis
                     history: history && {
                         state: oneOf(history.state, ["built", "rebuilt", "reused", "paused", "observing", "unavailable", "disabled"]),
                         reason: oneOf(history.reason, ["first", "limit", "settings", "rewrite_pause", "validation_pause", "validation", "not_enabled"]),
+                        coverage: history.coverage && exportCoverage(history.coverage, item.id, snapshots),
                         cycle: alias("cycle", history.cycleId), originIncluded: !!history.cycleId && cycleStarts.has(history.cycleId),
                     },
                     input: num(item.input), ordinaryInput: num(item.normal), read: num(item.read), write: num(item.write),
@@ -122,5 +125,40 @@ export function exportOpusDiagnostics(groups: OpusGroup[], scope: "round" | "vis
                 };
             }),
         })),
+    };
+}
+
+type Coverage = NonNullable<NonNullable<CacheSnapshot["history"]>["coverage"]>;
+function exportCoverage(c: Coverage, id: string, snapshots: CacheSnapshot[]) {
+    const eligible = (s: CacheSnapshot) => s.source?.mode === "offline" && s.source.kind === "initial" &&
+        !s.trigger && s.history?.coverage?.saved && !s.history.coverage.ambiguous &&
+        s.history.coverage.skip !== "boundary" && s.history.coverage.skip !== "mixed" && !s.history.coverage.retry &&
+        s.response?.outcome === "complete" && s.body && s.history.cycleId;
+    const current = snapshots.find(s => s.id === id && s.history?.coverage === c && eligible(s));
+    // previousRound comes from the last saved anchor of this exact scope and version.
+    const previous = current && c.previousRound && snapshots.find(s => s.opusRound === c.previousRound &&
+        s.sentOrder < current.sentOrder && s.session === current.session && s.endpoint === current.endpoint &&
+        s.model === current.model && s.history?.cycleId === current.history?.cycleId && eligible(s));
+    const prefix = (s: CacheSnapshot, field: "end" | "candidate") => {
+        const end = s.history?.coverage?.[field];
+        const { messages, ...params } = s.body!;
+        if (end && Array.isArray(messages) && end <= messages.length) return JSON.stringify([params, messages.slice(0,end)]);
+    };
+    const compare = (field: "end" | "candidate") => {
+        if (!previous || !current) return;
+        const left = prefix(previous, field), right = prefix(current, field);
+        if (left && right) return left === right;
+    };
+    return {
+        budget: num(c.budget), limit: num(c.limit), remaining: num(c.remaining),
+        a: num(c.a), aBlock: num(c.aBlock), b: num(c.b), before: num(c.before), after: num(c.after),
+        ambiguous: num(c.ambiguous), eventStart: num(c.start), eventEnd: num(c.end),
+        eventUtf16: num(c.chars), candidate: num(c.candidate),
+        eventEstimatedTokens: !c.ambiguous && c.skip !== "mixed" && c.skip !== "boundary" ? num(c.tokens) : undefined,
+        equalThroughEvent: compare("end"),
+        equalThroughCandidate: previous && c.candidateKey && previous.history?.coverage?.candidateKey === c.candidateKey
+            ? compare("candidate") : undefined,
+        state: oneOf(c.state, ["observe","skip"]),
+        skip: oneOf(c.skip, ["missing","mixed","boundary","retry"]),
     };
 }

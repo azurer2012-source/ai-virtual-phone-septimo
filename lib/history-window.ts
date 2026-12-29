@@ -1,7 +1,8 @@
+import { estimateTokens } from "./token-counter";
 import type { ChatMessage } from "./chat-storage";
 import type { LlmRequestMessage } from "./llm-provider-adapter";
 
-type Item = { tokens: number } & ({ kind: "entry"; sourceTag: string; entryId: string; length?: number } | { kind: "history"; msgIdx: number });
+type Item = { tokens: number } & ({ kind: "entry"; sourceTag: string; entryId: string; length?: number; direct?: boolean; eventText?: string } | { kind: "history"; msgIdx: number });
 type Anchor = { start: string; end: string; digest: string[]; version: string; writes: number; round: string; at: number;
     cycleId?: string; cycleStartedAt?: number; offlineTimes?: Record<string, string> };
 export type HistoryWindowDiagnostic = {
@@ -10,8 +11,9 @@ export type HistoryWindowDiagnostic = {
     cycleId?: string;
     cycleStartedAt?: number;
     windowSummary?: string;
+    coverage?: EventCoverage;
 };
-export type WindowJob = { saved?: (offlineTurnId?: string) => void };
+export type WindowJob = { retry?: boolean; saved?: (offlineTurnId?: string) => void };
 type Wire = { role: string; content: unknown; tool_calls?: unknown };
 type Draft = {
     key: string; version: string; mode: string; budget: number; growth: number; enabled: boolean;
@@ -22,6 +24,9 @@ type Draft = {
     stats?: string; sent?: LlmRequestMessage[]; first?: string[];
     diagnostic?: HistoryWindowDiagnostic;
     implicit?: boolean;
+    events?: Map<number, { count: number; direct: number; expected?: string }>;
+    pendingInput?: boolean;
+    completeReplies?: Set<number>;
 };
 const latest = new Map<string, string>();
 const observed = new Map<string, string[]>();
@@ -101,9 +106,18 @@ job, key, old, version: fingerprint([version, budget, growth]), mode, budget, gr
             if (latest.get(key) !== round) return;
             latest.delete(key);
             try {
-                if (d.blocked || read(key)?.round !== old?.round) return;
+                const current = read(key);
+                if (d.blocked || current?.round !== old?.round || (current?.writes ?? 0) >= 2 ||
+                    (!d.implicit && failures(key) >= 2)) return;
                 if (d.proposed && !d.failed) {
+                    // A previous request may have reported usage since beginWindow.
+                    // Replay this round's action against the latest committed counter.
+                    if (current && d.keep && !d.implicit && d.proposed.at - current.at < 3_600_000) {
+                        const action = writeActions.get(d.proposed);
+                        d.proposed.writes = action === "clear" ? 0 : (current.writes ?? 0) + (action === "increment" ? 1 : 0);
+                    }
                     localStorage.setItem(key, JSON.stringify(d.proposed));
+                    if (d.diagnostic?.coverage) d.diagnostic.coverage.saved = true;
                     localStorage.removeItem(guardPrefix + key);
                     if (d.proposed.writes >= 2) notifyPause();
                 } else if (d.failed && !d.implicit) {
@@ -171,6 +185,27 @@ export function chooseStart(d: Draft, pool: Item[], history: ChatMessage[], base
     const chats = selected.flatMap(p => p.kind === "history" ? [history[p.msgIdx]] : []);
     d.ids = chats.map(m => fingerprint(["msg", m.id]));
     d.size = sum(start);
+    if (d.mode === "线下" && !d.implicit && d.enabled) {
+        d.pendingInput = chats.at(-1)?.role === "user" && chats.at(-1)?.id?.startsWith("offline_pending_");
+        d.events = new Map();
+        d.completeReplies = new Set();
+        let index = 0;
+        const parts: string[] = [];
+        const finish = () => {
+            const group = d.events!.get(index);
+            if (group?.direct && group.count === parts.length) group.expected = fingerprint(parts.join("\n\n"));
+            parts.length = 0;
+        };
+        for (const item of selected) {
+            if (item.kind === "history") { finish(); index++; continue }
+            const group = d.events.get(index) ?? { count: 0, direct: 0 };
+            group.count++;
+            if (item.direct) group.direct++;
+            if (item.eventText != null) parts.push(item.eventText);
+            d.events.set(index, group);
+        }
+        finish();
+    }
     d.start = ids[start];
     if (new Set(ids.slice(start)).size !== selected.length) return skip("历史标识重复");
     // Last complete assistant text before the current input; never mark an unfinished tool exchange.
@@ -179,8 +214,11 @@ export function chooseStart(d: Draft, pool: Item[], history: ChatMessage[], base
         const m = chats[i];
         for (const c of m.nativeToolCalls ?? []) pending.add(c.id);
         if (m.nativeToolResult && !pending.delete(m.nativeToolResult.toolCallId)) { d.end = undefined; return skip("孤立工具结果") };
-        if (!d.keep && i < chats.length - 1 && !pending.size && m.role === "assistant" &&
-            !m.nativeToolCalls?.length && m.content?.trim() && !m.isRetracted) d.end = d.ids[i];
+        if ((!d.keep || d.completeReplies) && i < chats.length - 1 && !pending.size && m.role === "assistant" &&
+            !m.nativeToolCalls?.length && m.content?.trim() && !m.isRetracted) {
+            if (!d.keep) d.end = d.ids[i];
+            if (m.id?.endsWith("_assistant")) d.completeReplies?.add(i);
+        }
     }
     if (pending.size) { d.end = undefined; return skip("工具链未闭合") }
     // Implicit caching needs a stable start only, never a Claude breakpoint.
@@ -251,6 +289,9 @@ export function applyWindow(d: Draft, body: Record<string, unknown>, messages: L
             cycleId: d.old?.cycleId,
             cycleStartedAt: d.old?.cycleStartedAt,
         };
+        if (d.mode === "线下" && d.enabled && !d.implicit) {
+            d.diagnostic.coverage = locateEvents(d, wire, open, used ? d.ids!.indexOf(d.end!) : -1);
+        }
         if (d.observe) {
             const size = used ? d.size : d.baseSize;
             const max = d.enabled ? d.budget + d.growth : d.budget;
@@ -349,14 +390,96 @@ export type HistoryDraft = Draft;
 
 // Only count repeated large rewrites for unchanged, still-warm windows.
 // Responses may arrive before or after the UI confirms durable storage.
+const writeActions = new WeakMap<Anchor, "clear" | "increment">();
 const tracking = new Map<string, { key: string; state: Anchor }>();
 export function observeWrite(round: string, write?: number, readTokens?: number) {
     const item = tracking.get(round);
     if (!item || write == null || readTokens == null) return;
     tracking.delete(round);
     const { key, state } = item;
+    writeActions.set(state, write >= 1024 ? "increment" : "clear");
     state.writes = write >= 1024 ? state.writes + 1 : 0;
     if (read(key)?.round === round) {
         try { localStorage.setItem(key, JSON.stringify(state)); if (state.writes >= 2) notifyPause() } catch { /* optional diagnostics */ }
     }
+}
+
+// Positions are one-based in the final request. Never infer event provenance from text.
+type EventCoverage = {
+    budget: number; limit: number; remaining?: number;
+    a?: number; aBlock?: number; b?: number; before: number; after: number; ambiguous: number;
+    start?: number; end?: number; chars?: number; candidate?: number; candidateKey?: string; tokens?: number;
+    retry?: boolean; saved?: boolean; previousRound?: string;
+    state: "observe" | "skip";
+    skip?: "missing" | "mixed" | "boundary" | "retry";
+};
+function locateEvents(d: Draft, wire: Wire[], open: number, end: number): EventCoverage {
+    const limit = d.budget + d.growth;
+    const result: EventCoverage = {
+        budget: d.budget, limit, remaining: d.size == null ? undefined : Math.max(0, limit - d.size),
+        before: 0, after: 0, ambiguous: 0, state: "observe", retry: d.job.retry,
+        previousRound: d.keep ? d.old?.round : undefined,
+    };
+    for (let i = 0; i <= open; i++) {
+        const parts = wire[i]?.content;
+        if (!Array.isArray(parts)) continue;
+        const block = parts.findIndex(p => p?.cache_control);
+        if (block >= 0) { result.a = i + 1; result.aBlock = block + 1 }
+    }
+    if (end < 0 || !d.sent || !d.events) {
+        result.remaining = undefined;
+        result.state = "skip";
+        result.skip = "boundary";
+        return result;
+    }
+    const sent = d.sent;
+    const history = (i: number) => "History [" + i + "]";
+    const b = sent.findIndex((m,i) => i > open && m.marker?.split(" + ").at(-1) === history(end));
+    result.b = b + 1;
+    if (!d.events.size) return { ...result, state: "skip", skip: result.retry ? "retry" : "missing" };
+    const positions = new Map<string, number>();
+    for (let i = open + 1; i < sent.length; i++) {
+        const tag = sent[i].marker;
+        if (tag?.startsWith("History [")) positions.set(tag, positions.has(tag) ? -1 : i);
+    }
+    for (const [index, group] of d.events) {
+        if (!group.direct) continue;
+        const pos = (positions.get(history(index - 1)) ?? -1) + 1;
+        const event = wire[pos];
+        const tags = sent[pos]?.marker?.split(" + ");
+        if (!pos || event?.role !== "system" || typeof event.content !== "string" ||
+            group.expected !== fingerprint(event.content) || !tags?.every(t => /^ShortTerm Event \[[\w-]+\]$/.test(t)) ||
+            sent[pos+1]?.marker !== history(index) || (pos > b) !== (index > end)) {
+            result.ambiguous += group.direct;
+            continue;
+        }
+        if (pos < b) { result.before += group.direct; continue }
+        result.after += group.direct;
+        if (result.after > group.direct) {
+            result.skip = "boundary";
+            result.start = result.end = result.chars = result.candidate = result.tokens = undefined;
+            result.candidateKey = undefined;
+            continue;
+        }
+        result.start = result.end = pos + 1;
+        result.chars = event.content.length;
+        result.tokens = estimateTokens(event.content);
+        if (group.direct !== group.count) result.skip = "mixed";
+        const gap = sent.slice(b + 1, pos);
+        if (!d.pendingInput || index !== end + 1 + gap.length || gap.length % 2 ||
+            gap.some((m,i) => m.marker !== history(end + i + 1) ||
+                m.role !== (i % 2 ? "assistant" : "user") || typeof m.content !== "string") ||
+            wire[pos+1]?.role !== "user") result.skip = "boundary";
+        const reply = wire[pos+2];
+        if (d.completeReplies?.has(index+1) && sent[pos+2]?.marker === history(index+1) && reply?.role === "assistant" &&
+            !reply.tool_calls && typeof reply.content === "string" && reply.content.trim()) {
+            result.candidate = pos + 3;
+            result.candidateKey = d.ids?.[index+1];
+        }
+    }
+    if (result.retry) result.skip = "retry";
+    else if (result.ambiguous) result.skip = "boundary";
+    else if (!result.after) result.skip = "missing";
+    if (result.skip) result.state = "skip";
+    return result;
 }
