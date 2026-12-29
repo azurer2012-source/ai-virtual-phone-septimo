@@ -10,7 +10,7 @@ import { getMemoryExcerpts, type RequestMemory } from "@/lib/memory-diagnostics"
 const methods = {
     read_error: "读取失败。", selection_error: "选取过程出错，未完成检索。",
     empty: "当时没有可用记忆。", no_context: "没有检索上下文，未选取。",
-    all: "全部放得下，没有调用向量接口。", vector: "按相关性排序。",
+    all: "全部放得下，没有调用向量接口。", vector: "按相关性选取。",
     recent: "按最新优先选取。", core: "激活条目优先，再按日期从新到旧选取。",
 };
 const fallbackReasons = {
@@ -55,7 +55,7 @@ export function MemoryDetail({ step }: { step: DiagnosticStep }) {
     return <details>
         <summary>记忆 · {uncertain ? `已选 ${selectedTotal} 条，提交情况未确认` :
             !included ? "带入 0 条" : `带入 ${included} 条 · 长期 ${memory.long.injection === "included" ? memory.long.selected : 0}、核心 ${memory.core.injection === "included" ? memory.core.selected : 0}`}
-            {memory.long.method === "vector" ? " · 相关性排序" : memory.long.method === "recent" ? " · 最新优先" : memory.long.method === "all" ? " · 全选" : ""}
+            {memory.long.method === "vector" ? " · 相关性选取" : memory.long.method === "recent" ? " · 最新优先" : memory.long.method === "all" ? " · 全选" : ""}
         </summary>
         <div className="space-y-2">
             {!excerpts && (selectedTotal > 0 || !!memory.long.scores?.length) && <p>当时的临时短摘已过期。</p>}

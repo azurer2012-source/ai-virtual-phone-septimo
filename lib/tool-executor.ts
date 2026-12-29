@@ -32,6 +32,7 @@ import { AGENT_COMPUTER_CAPABILITY_ID, CALENDAR_MANAGEMENT_CAPABILITY_ID, LOCAL_
 import { bridgeConnection, loadBridgeDataItems, loadBridgeShortcutActions, readAllBridgeStateSnapshots, readBridgeStateSnapshot } from "./reality-bridge/storage";
 import { createShortcutCommand, deliverShortcutCommand, waitForShortcutCommand } from "./shortcut-command-client";
 import { loadMemoryEntriesByType, saveMemoryEntry } from "./memory-storage";
+import { fillMissingEmbedding } from "./memory-vector-repair";
 import type { MemoryEntry } from "./memory-types";
 import { loadCharacters } from "./character-storage";
 import {
@@ -3123,6 +3124,8 @@ async function persistMemoryWriteRequest(
     };
 
     await saveMemoryEntry(entry);
+    // The text is already durable even if the embedding provider is unavailable.
+    await fillMissingEmbedding(entry).catch(() => undefined);
 
     return {
         name: "写入记忆",

@@ -38,7 +38,7 @@ export function resolveEmbeddingModel(apiConfig: Pick<ApiConfig, "provider" | "d
 export async function generateEmbedding(
     text: string,
     apiConfig: ApiConfig,
-    options: { throwOnError?: boolean } = {}
+    options: { throwOnError?: boolean; signal?: AbortSignal } = {}
 ): Promise<number[] | null> {
     const fail = (message: string): null => {
         if (options.throwOnError) throw new Error(message);
@@ -61,6 +61,7 @@ export async function generateEmbedding(
 
     try {
         const res = await fetch(url, {
+            signal: options.signal,
             method: "POST",
             headers,
             body: JSON.stringify({
@@ -73,7 +74,7 @@ export async function generateEmbedding(
         }
         const data = await res.json();
         const embedding = data?.data?.[0]?.embedding;
-        if (!Array.isArray(embedding) || embedding.length === 0) {
+        if (!Array.isArray(embedding) || !embedding.every(Number.isFinite) || !embedding.some(v => v !== 0)) {
             return fail("接口未返回向量数据");
         }
         return embedding;

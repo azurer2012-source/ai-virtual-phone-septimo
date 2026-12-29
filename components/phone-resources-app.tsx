@@ -48,6 +48,8 @@ export function PhoneResourcesApp({ onClose, onNotice, initialPage }: { onClose:
                 setMemoryView(prevMemoryView);
             } else if (memoryView === "detail") {
                 setMemoryView("list");
+                setMemoryCharId("");
+                setMemoryCharName("");
             } else {
                 setCurrentPage("main");
                 setMemoryView("list");

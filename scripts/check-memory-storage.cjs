@@ -14,7 +14,13 @@ const root = path.resolve(__dirname, "..");
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "float-memory-storage-test-"));
 const page = path.join(scratch, "index.html");
 const modules = {};
-for (const name of ["memory-types", "memory-storage", "idb-open", "memory-summary-activity", "memory-summary-source", "memory-summarizer", "token-counter", "chat-offline-storage"]) modules["./"+name] = ts.transpileModule(fs.readFileSync(path.join(root,"lib",name+".ts"),"utf8"), {compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
+for (const name of ["memory-vector-repair", "memory-service", "memory-diagnostics", "memory-types", "memory-storage", "idb-open", "memory-summary-activity", "memory-summary-source", "memory-summarizer", "token-counter", "chat-offline-storage"]) modules["./"+name] = ts.transpileModule(fs.readFileSync(path.join(root,"lib",name+".ts"),"utf8"), {compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
+const tools = fs.readFileSync(path.join(root, "lib/tool-executor.ts"), "utf8");
+modules.toolWrite = ts.transpileModule(
+    tools.slice(tools.indexOf("function normalizeMemoryContent("), tools.indexOf("export async function approveMemoryWriteRequest("))
+    + "\nexports.write = persistMemoryWriteRequest;",
+    {compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}
+).outputText;
 const harness = String.raw`
 const sources=MODULES;
 const cache=new Map();const loaded={'./kv-db':{kvGet:k=>cache.get(k)||null,kvSet:(k,v)=>cache.set(k,v),registerKvMigration(){},registerDynamicPrefix(){}}};
@@ -42,6 +48,44 @@ await mem.ensureSummaryCycleStart('a','2026-12-17');await mem.ensureSummaryCycle
 const p={characterId:'a',batchId:'batch1',coveredAt:'2026-12-18T01:00:00.000Z',coveredIds:['chat:same-time-1'],completedAt:'2026-12-18T02:00:00.000Z',coreCount:1};
 const entry={id:'batch1',characterId:'a',type:'long_term',createdAt:'2026-12-18',content:'summary'};
 await mem.saveSummaryProgress(p,entry);
+const {fillMissingEmbedding}=require('./memory-vector-repair');
+const api={id:'mock',apiKey:'test',defaultModel:'bge-m3'};
+const settings=loaded['./settings-storage'], embeddings=loaded['./memory-embedding'];
+const previous=settings.resolveAuxiliaryApiConfig;
+settings.resolveAuxiliaryApiConfig=()=>api;
+let calls=0;
+embeddings.resolveEmbeddingModel=()=>api.defaultModel;
+embeddings.generateEmbedding=async()=>{calls++;return [1,2]};
+embeddings.cosineSimilarity=()=>1;
+check(await fillMissingEmbedding(entry)==='skipped'&&!calls,'disabled requested vector');
+const key='ai_phone_memory_config_v1',originalConfig=cache.get(key);
+cache.set(key,JSON.stringify({vectorRecallEnabled:true}));
+for(const changed of [{characterId:'b'},{content:'edited'},{createdAt:'changed'},{id:'old-core'},{id:'deleted'}])
+    check(await fillMissingEmbedding({...entry,...changed})==='skipped'&&!calls,'stale preview sent');
+embeddings.generateEmbedding=async()=>{throw Error('mock failure')};
+check(await fillMissingEmbedding(entry)==='failed','failed generation');
+embeddings.generateEmbedding=async()=>{await mem.saveMemoryEntry({...entry,content:'changed'});return [1,2]};
+check(await fillMissingEmbedding(entry)==='skipped','overwrote edit');
+await mem.saveMemoryEntry(entry);
+embeddings.generateEmbedding=async()=>{calls++;return [1,2]};
+check(await fillMissingEmbedding(entry)==='saved','retry failed');
+check(await fillMissingEmbedding(entry)==='skipped'&&calls===1,'recomputed vector');
+check(JSON.stringify((await mem.loadMemoryEntriesByType('a','long_term'))[0])===JSON.stringify({...entry,embedding:[1,2]}),'changed other fields');
+const report={};
+await require('./memory-service').retrieveMemoriesForPrompt('a','test',{vectorRecallEnabled:true,longTermTokenBudget:1},report);
+check(report.method==='vector'&&report.candidates===1,'repaired entry missing from recall');
+const tool={};
+new Function('exports','loadMemoryEntriesByType','saveMemoryEntry','fillMissingEmbedding',sources.toolWrite)(
+    tool,mem.loadMemoryEntriesByType,mem.saveMemoryEntry,fillMissingEmbedding);
+const req={characterId:'tool',content:'new memory',importance:0.8};
+const before=calls;
+await tool.write(req);
+await tool.write(req);
+check(calls===before+1&&(await mem.loadMemoryEntries('tool'))[0].embedding.length===2,'tool duplicate or missing vector');
+embeddings.generateEmbedding=async()=>{throw Error('offline')};
+check((await tool.write({...req,content:'another memory'},{approvedByUser:true})).success,'tool failed on embedding error');
+check((await mem.loadMemoryEntries('tool')).some(e=>e.content==='another memory'&&!e.embedding),'lost unembedded memory');
+cache.set(key,originalConfig);settings.resolveAuxiliaryApiConfig=previous;
 let failed=false;try{await mem.saveSummaryProgress({...p,batchId:'must-rollback',coreCount:2},entry)}catch{failed=true}check(failed,'duplicate add did not reject');check((await mem.loadSummaryProgress('a')).batchId==='batch1','checkpoint survived aborted transaction');
 check((await mem.loadMemoryEntriesByType('a','core')).length===1,'core disappeared');check((await mem.loadMemoryEntries('b')).length===0,'cross-character leak');
 const frame=document.createElement('iframe');document.body.appendChild(frame);

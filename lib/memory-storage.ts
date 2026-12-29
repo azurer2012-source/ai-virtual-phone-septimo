@@ -79,8 +79,35 @@ export async function saveMemoryEntry(entry: MemoryEntry): Promise<void> {
     }
 }
 
-export async function loadMemoryEntries(characterId: string): Promise<MemoryEntry[]> {
+// Check the snapshot both before sending text and atomically when merging the response.
+export async function checkMissingEmbedding(entry: MemoryEntry, embedding?: number[]): Promise<boolean> {
     const db = await openDb();
+    if (!db) throw new Error("记忆数据库不可用");
+    try {
+        const tx = db.transaction(STORE_NAME, embedding ? "readwrite" : "readonly");
+        const store = tx.objectStore(STORE_NAME);
+        return await new Promise<boolean>((resolve, reject) => {
+            let eligible = false;
+            const request = store.get(entry.id);
+            request.onsuccess = () => {
+                const current: MemoryEntry | undefined = request.result;
+                if (current?.type !== "long_term" || current.characterId !== entry.characterId ||
+                    current.content !== entry.content || current.createdAt !== entry.createdAt ||
+                    current.embedding?.length || !current.content.trim()) return;
+                eligible = true;
+                if (embedding) store.put({ ...current, embedding });
+            };
+            tx.oncomplete = () => resolve(eligible);
+            tx.onabort = () => reject(tx.error || new Error("向量更新中断"));
+        });
+    } finally {
+        db.close();
+    }
+}
+
+export async function loadMemoryEntries(characterId: string, strict = false): Promise<MemoryEntry[]> {
+    const db = await openDb();
+    if (!db && strict) throw new Error("记忆数据库不可用");
     if (!db) return [];
     try {
         let entries: MemoryEntry[];

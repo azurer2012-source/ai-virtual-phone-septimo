@@ -8,6 +8,17 @@ import { generateEmbedding, resolveEmbeddingModel, cosineSimilarity } from "./me
 import { estimateTokens } from "./token-counter";
 import { excerpt, type SelectionDraft as Selection } from "./memory-diagnostics";
 
+// Freeze presentation only after selection. The prompt and diagnostic excerpts
+// consume this same order, even when the query changes the similarity ranking.
+function inPromptOrder(selected: MemoryEntry[]): MemoryEntry[] {
+    return [...selected].sort((a, b) => {
+        const timeA = Date.parse(a.createdAt);
+        const timeB = Date.parse(b.createdAt);
+        const byTime = (Number.isFinite(timeA) ? timeA : 0) - (Number.isFinite(timeB) ? timeB : 0);
+        return byTime || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+    });
+}
+
 /**
  * Retrieve relevant long-term memories for prompt injection.
  * Strategy:
@@ -40,7 +51,7 @@ export async function retrieveMemoriesForPrompt(
     // Strategy 1: all fit within budget → return all
     if (totalTokens <= budget) {
         if (report) Object.assign(report, { method: "all", candidates: longTermEntries.length, selected: longTermEntries.length, used: totalTokens });
-        return longTermEntries;
+        return inPromptOrder(longTermEntries);
     }
 
     // Strategy 2: vector recall enabled + embedding API configured → vector search, fill by relevance
@@ -64,7 +75,7 @@ export async function retrieveMemoriesForPrompt(
                     report.alternatives = next.map(s => excerpt(s.entry));
                     report.scores = next.map(s => s.score);
                 }
-                return result;
+                return inPromptOrder(result);
             }
         }
     }
@@ -75,7 +86,7 @@ export async function retrieveMemoriesForPrompt(
     );
     const result = fillByBudget(sorted, budget, report);
     if (report) Object.assign(report, { method: "recent", fallback });
-    return result;
+    return inPromptOrder(result);
 }
 
 export async function retrieveCoreMemoriesForPrompt(

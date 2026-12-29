@@ -16,6 +16,7 @@ import {
     loadMemoryConfig,
     saveMemoryConfig,
     loadMemoryEntriesByType,
+    loadMemoryEntries,
     saveMemoryEntry,
     deleteMemoryEntry,
     deleteCharacterMemoriesByType,
@@ -31,6 +32,7 @@ import { inspectTimeSummary, previewOldestSummary, runSummarizationPipeline } fr
 import { runCoreMemoryPipeline } from "@/lib/core-memory-builder";
 import { resolveAuxiliaryApiConfig, resolveUserIdentity } from "@/lib/settings-storage";
 import { generateEmbedding, resolveEmbeddingModel } from "@/lib/memory-embedding";
+import { fillMissingEmbedding, vectorBinding } from "@/lib/memory-vector-repair";
 import { BINDING_ACCENTS } from "@/lib/ui-accent-colors";
 
 type MemoryView = "list" | "detail" | "settings";
@@ -179,6 +181,94 @@ function MemorySettingsSliderItem({
             />
         </div>
     );
+}
+
+function VectorCoverage({ characterId, name, enabled, entries }: {
+    characterId: string; name: string; enabled: boolean; entries: MemoryEntry[];
+}) {
+    const [rows, setRows] = useState<MemoryEntry[] | null>(null);
+    const [error, setError] = useState(false);
+    const [open, setOpen] = useState(false);
+    const [busy, setBusy] = useState(false);
+    const [status, setStatus] = useState("");
+    const [failed, setFailed] = useState<string[]>([]);
+    const active = useRef(false);
+    const refresh = useCallback(async () => {
+        setError(false);
+        try {
+            const entries = await loadMemoryEntries(characterId, true);
+            const longTerm = entries.filter(e => e.type === "long_term");
+            setRows(longTerm);
+            if (longTerm.every(e => e.embedding?.length)) setOpen(false);
+        } catch {
+            setRows(null);
+            setError(true);
+        }
+    }, [characterId]);
+    useEffect(() => {
+        active.current = true;
+        return () => { active.current = false; };
+    }, []);
+    useEffect(() => {
+        if (!open) void refresh();
+    }, [entries, open, refresh]);
+
+    const missing = rows?.filter(e => !e.embedding?.length) ?? [];
+    const count = (rows?.length ?? 0) - missing.length;
+    const binding = enabled && open ? vectorBinding() : null;
+    const repair = async (batch: MemoryEntry[]) => {
+        if (busy || !binding) return;
+        setBusy(true);
+        let saved = 0, skipped = 0;
+        const errors: string[] = [];
+        for (const entry of batch) {
+            if (!active.current) return;
+            setStatus(`正在补齐 ${saved + skipped + errors.length + 1} / ${batch.length}`);
+            const result = await fillMissingEmbedding(entry, binding);
+            if (result === "failed") errors.push(entry.id);
+            else if (result === "saved") saved++;
+            else skipped++;
+        }
+        setFailed(prev => [...prev.filter(id => !batch.some(e => e.id === id)), ...errors]);
+        await refresh();
+        setStatus(`已补齐 ${saved} 条` + (errors.length ? `，失败 ${errors.length} 条，请检查向量配置或重试` : "")
+            + (skipped ? `，跳过 ${skipped} 条，请核对记忆或配置变化` : ""));
+        setBusy(false);
+    };
+    const button = "ui-btn ui-btn-outline py-1 px-3 ts-12";
+    return <>
+        <div className="menu-item">
+            <MemorySettingsIcon icon={Archive} color={BINDING_ACCENTS.embedding} />
+            <div className="menu-label-group">
+                <span className="menu-label">长期记忆向量覆盖</span>
+                <span className="menu-desc">{error ? "记忆读取失败" : !rows ? "正在读取…" : !rows.length ? "暂无长期记忆" :
+                    `已生成 ${count} / ${rows.length} 条（${(100 * count / rows.length).toFixed(1)}%）`}</span>
+                {status && <span className="menu-desc" role="status">{status}</span>}
+            </div>
+            <div className="menu-right">
+                {error ? <button className={button} onClick={refresh}>重试</button> :
+                    enabled && missing.length > 0 && <button className={button} disabled={busy} aria-expanded={open}
+                        onClick={() => { setStatus(""); setOpen(!open); }}>{open ? "收起" : "补齐缺失"}</button>}
+            </div>
+        </div>
+        {enabled && open && missing.length > 0 && <div className="px-6 py-3 text-sm" style={{ overflowWrap: "anywhere" }}>
+            <p className="font-medium">{name} · 缺少向量 {missing.length} 条</p>
+            <p className="menu-desc mt-2">{binding
+                ? `仅将下列缺失项正文发给 ${binding.provider} 的 ${resolveEmbeddingModel(binding)}，每条一次，可能产生费用。保留原文和整理进度。离开设置将停止后续请求。`
+                : "请先在绑定管理中配置向量召回 API 和密钥。"}</p>
+            <div className="my-2 overflow-y-auto" style={{ maxHeight: "35vh" }}>
+                {missing.map(entry => <div key={entry.id} className="py-2">
+                    <div className="flex items-center justify-between">
+                        <span className="menu-desc">创建于 {new Date(entry.createdAt).toLocaleDateString()}</span>
+                        {failed.includes(entry.id) && <button className={button + " shrink-0 whitespace-nowrap"} disabled={busy || !binding}
+                            onClick={() => repair([entry])}>失败 · 重试</button>}
+                    </div>
+                    <p className="whitespace-pre-wrap select-text">{entry.content}</p>
+                </div>)}
+            </div>
+            <button className={button} disabled={busy || !binding} onClick={() => repair(missing)}>确认补齐 {missing.length} 条</button>
+        </div>}
+    </>;
 }
 
 function ObReviewList({ characters }: { characters: CharacterMemoryInfo[] }) {
@@ -1144,6 +1234,9 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
                             }} />
                         </div>
                     </div>
+                    {selectedCharId && <VectorCoverage key={selectedCharId} characterId={selectedCharId}
+                        entries={longTermEntries} name={selectedChar?.name || "当前角色"} enabled={config.vectorRecallEnabled} />}
+                    {!selectedCharId && <p className="menu-desc px-6 py-3">从角色记忆详情进入设置，可查看并补齐长期记忆向量。</p>}
                 </div>
 
                 {/* Token budget sliders */}

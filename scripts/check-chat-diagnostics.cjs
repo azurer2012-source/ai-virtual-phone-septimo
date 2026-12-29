@@ -358,8 +358,31 @@ window.onerror = message => finish("FAIL " + message);
         saved[0].memory.core.injection==="absent" && saved[2].memory.long.injection==="unknown" &&
         (await loadChatDiagnostics("B")).find(row=>row.id==="memory-offline").steps[0].memory.long.selected===1,
         "request-specific memory association");
-    check(!JSON.stringify(saved).includes("sentinel-long") && getMemoryExcerpts(firstMemory.id).long.excerpts[0]==="sentinel-long" &&
+    check(!JSON.stringify(saved).includes("sentinel-long") && getMemoryExcerpts(firstMemory.id).long.excerpts.join("|")==="b|sentinel-long|c" &&
         JSON.stringify(wireMemory)===originalMemory && calls===4,"memory privacy, mutation or extra vector calls");
+    const formatLong = require("./memory-injector").formatLongTermMemories;
+    check(block==="<memoryLongTerm>- b\\n- sentinel-long\\n- c</memoryLongTerm>","all-fit prompt order");
+    const fixture=Array.from({length:19},(_,i)=>({
+        id:String(i).padStart(2,"0"),content:String(i).padStart(2,"0"),
+        createdAt:new Date(Date.UTC(2026,0,1+Math.floor(i/2))).toISOString(),
+        embedding:i<13?[i]:undefined,
+    }));
+    entries.splice(0,entries.length,...fixture);
+    loaded["./memory-embedding"].generateEmbedding=async text=>text==="missing"?null:[text==="reverse"?-1:1];
+    loaded["./memory-embedding"].cosineSimilarity=([direction],[i])=>direction*i/20;
+    const compareConfig={...config,longTermTokenBudget:17*6};
+    const forward=await recall("A","forward",compareConfig);
+    const reverse=await recall("A","reverse",compareConfig);
+    check(forward.length===13 && formatLong(forward)===formatLong(reverse) &&
+        formatLong(forward)===formatLong(fixture.slice(0,13)),"same set changed prompt prefix");
+    const recent=await recall("A","missing",compareConfig);
+    check(formatLong(recent)===formatLong(fixture.slice(2)),"recent fallback lost newest entries or order");
+    fixture.forEach((e,i)=>e.embedding=[i]);
+    const changed=memorySelection(102);
+    const high=await recall("A","forward",compareConfig,changed);
+    const low=await recall("A","reverse",compareConfig);
+    check(formatLong(high)===formatLong(recent) && formatLong(low)===formatLong(fixture.slice(0,17)) &&
+        changed.alternatives.join()==="01,00" && changed.scores.join()==="0.05,0","selection or alternate ranks changed");
     const billingUsage = {prompt_tokens:200,completion_tokens:10,prompt_tokens_details:{cached_tokens:100,cache_write_tokens:30},cost:0.01};
     function billStep(trace, index, stepIndex, defer = false) {
         const step = trace.startStep("request");
