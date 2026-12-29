@@ -3,7 +3,7 @@ import type { LlmRequestPayload } from "./llm-provider-adapter";
 import type { DiagnosticRequestSource, ProactiveDiagnostic } from "./chat-diagnostic-trace";
 import { createDiagnosticRoundBuffer, nextDiagnosticOrder, type DiagnosticRoundHandle } from "./diagnostic-round-buffer";
 
-export const PREFIX_ROUND_LIMIT = 10;
+export const PREFIX_ROUND_LIMIT = 15;
 export const OPUS_ROUND_LIMIT = 10;
 const PREFIX_BODY_BUDGET = 8_000_000;
 type ComparisonBasis = "previous_initial" | "round_initial" | "previous_unclassified" | "manual";
@@ -40,7 +40,7 @@ export type CacheSnapshot = {
     response?: { completedAt: string; elapsedMs: number; status?: number; outcome: string;
         cachedTokens?: number; inputTokens?: number; cacheReported: boolean };
 };
-let enabled = false;
+let enabled = true;
 export const cacheDiagnosticsEvent = "cache-diagnostics-change";
 function notify() { if (typeof window !== "undefined") window.dispatchEvent(new Event(cacheDiagnosticsEvent)); }
 const prefixBuffer = createDiagnosticRoundBuffer<CacheSnapshot>(PREFIX_ROUND_LIMIT, notify);

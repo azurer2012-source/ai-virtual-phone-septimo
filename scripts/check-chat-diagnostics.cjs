@@ -133,7 +133,7 @@ window.onerror = message => finish("FAIL " + message);
         }}), {headers:{"content-type":"application/json"}});
     };
     check(fileMode, "unexpected test origin");
-    setCacheDiagnostics(true);
+    check(getCacheDiagnostics().enabled, "prefix collection must start enabled");
     setDebugPromptSnapshot({id:"assembled-a",origin:"request",messages:payload.messagesForLog});
     const response = await fetchLlmPayload(payload, {trace:a,diagnosticSessionId:"chat-a",promptSnapshotId:"assembled-a"});
     check((await response.json()).usage.prompt_tokens === 12, "response clone consumed original");
@@ -382,7 +382,7 @@ window.onerror = message => finish("FAIL " + message);
     }
     const firstTrace = startChatDiagnostic("retention-1","sentinel-private-session","online",[]);
     const pending = billStep(firstTrace,1,1,true);
-    for(let i=2;i<=11;i++) {
+    for(let i=2;i<=16;i++) {
         const trace=startChatDiagnostic("retention-"+i,"sentinel-private-session","online",[]);
         const initial=billStep(trace,i,1);
         const tool=trace.startStep("tool");
@@ -397,21 +397,21 @@ window.onerror = message => finish("FAIL " + message);
             sample.summary.includes("本条正文开头 "+sharedText.length+" 字符一致"), "first changed message or text offset was not reported");
         trace.finish("complete");
     }
-    check(getCacheDiagnostics().groups.length===11 && getOpusLedger().length===11, "in-flight round was not protected");
+    check(getCacheDiagnostics().groups.length===16 && getOpusLedger().length===11, "in-flight round was not protected");
     firstTrace.finish("complete");
     check(getOpusLedger().length===11,"pending reply was evicted before observation finished");
     pending.finishStep();
     const prefixes=getCacheDiagnostics().groups;
     const ledger=getOpusLedger();
-    check(prefixes.map(group=>group.diagnosticRoundId).join()===Array.from({length:10},(_,i)=>"retention-"+(11-i)).join(), "wrong prefix round retention or ordering");
-    check(ledger.map(group=>group.diagnosticRoundId).join()===Array.from({length:10},(_,i)=>"retention-"+(11-i)).join(), "wrong ledger round retention or ordering");
+    check(prefixes.map(group=>group.diagnosticRoundId).join()===Array.from({length:15},(_,i)=>"retention-"+(16-i)).join(), "wrong prefix round retention or ordering");
+    check(ledger.map(group=>group.diagnosticRoundId).join()===Array.from({length:10},(_,i)=>"retention-"+(16-i)).join(), "wrong ledger round retention or ordering");
     check(prefixes.every(group=>group.entries.length===2) && ledger.every(group=>group.entries.length===2), "a retained round lost a request");
     const prefixJson=exportPrefixDiagnostics(prefixes,"visible");
     const compared = prefixes[0].entries[1];
     check(prefixJson.rounds[0].requests[1].difference.sharedChars === compared.difference.sharedChars &&
         compared.summary.includes("共同正文前缀 "+compared.difference.sharedChars+" 字符"), "summary and exported prefix lengths differ");
     const opusJson=exportOpusDiagnostics(ledger,"visible");
-    check(prefixJson.roundCount===10 && prefixJson.requestCount===20 && opusJson.roundCount===10 && opusJson.requestCount===20, "export counts wrong");
+    check(prefixJson.roundCount===15 && prefixJson.requestCount===30 && opusJson.roundCount===10 && opusJson.requestCount===20, "export counts wrong");
     check(prefixJson.rounds[0].requests[1].baseline===prefixJson.rounds[0].requests[0].request &&
         prefixJson.rounds[0].requests[1].request===opusJson.rounds[0].requests[1].request, "export linkage or shared aliases broken");
     check(!JSON.stringify([prefixJson,opusJson]).includes("sentinel-") && !JSON.stringify(prefixJson).includes("retention-"), "cache export retained privacy sentinel or real IDs");
@@ -420,6 +420,7 @@ window.onerror = message => finish("FAIL " + message);
     const late=billStep(oldTrace,99,1,true);
     clearOpusLedger();
     setCacheDiagnostics(false);
+    check(!getCacheDiagnostics().enabled && !getCacheDiagnostics().groups.length, "disable must clear samples");
     setCacheDiagnostics(true);
     late.finishStep();
     billStep(oldTrace,99,2);
