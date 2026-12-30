@@ -3,8 +3,10 @@ import type { ChatMessage } from "./chat-storage";
 import type { LlmRequestMessage } from "./llm-provider-adapter";
 
 type Item = { tokens: number } & ({ kind: "entry"; sourceTag: string; entryId: string; length?: number; direct?: boolean; eventText?: string } | { kind: "history"; msgIdx: number });
+// A bounded record of the cut, not a global list of consumed interactions.
+type MomentCut = { excluded: string[]; overflow?: boolean; previous?: string; carried?: string[] };
 type Anchor = { start: string; end: string; digest: string[]; version: string; writes: number; round: string; at: number;
-    cycleId?: string; cycleStartedAt?: number; offlineTimes?: Record<string, string> };
+    momentCut?: MomentCut; momentPrefix?: string[]; cycleId?: string; cycleStartedAt?: number; offlineTimes?: Record<string, string> };
 export type HistoryWindowDiagnostic = {
     state: "built" | "rebuilt" | "reused" | "paused" | "observing" | "unavailable" | "disabled";
     reason?: "first" | "limit" | "settings" | "rewrite_pause" | "validation_pause" | "validation" | "not_enabled";
@@ -26,6 +28,9 @@ type Draft = {
     implicit?: boolean;
     events?: Map<number, { count: number; direct: number; expected?: string }>;
     pendingInput?: boolean;
+    momentPrefix?: string[];
+    momentCut?: MomentCut;
+    movedLateMoment?: boolean;
     completeReplies?: Set<number>;
 };
 const latest = new Map<string, string>();
@@ -156,6 +161,35 @@ export function chooseStart(d: Draft, pool: Item[], history: ChatMessage[], base
             start = at; d.keep = true;
         } else d.reason = "超过上限，开始新缓存周期";
     } else d.reason = old ? "设置变化，重选历史范围" : "首次建立历史缓存";
+    const isBatch = (p: Item) => p.kind === "entry" && p.sourceTag === "recent_moments" &&
+        p.entryId.startsWith("moment-batch:");
+    let early: Item[] = [];
+    if (d.keep && old && !d.implicit) {
+        const cut = old.momentCut;
+        const excluded = new Set(cut?.excluded);
+        const carried = new Set(cut?.carried);
+        let previous = cut?.previous ? ids.indexOf(cut.previous) : -1;
+        if (previous < 0 && excluded.size) {
+            for (let i = start - 1; i >= 0; i--) {
+                if (excluded.has(ids[i])) { previous = i; break; }
+            }
+        }
+        const floor = previous < 0 ? base : Math.min(previous + 1, base);
+        early = pool.slice(0, start).filter((p,i) => isBatch(p) && !excluded.has(ids[i]) &&
+            (i >= floor || carried.has(ids[i])));
+        // Older anchors or a cut beyond the retained evidence cannot prove
+        // which of these entries was already cropped. Use the normal window.
+        const oldest = cut?.overflow ? ids.indexOf(cut.excluded[0]) : -1;
+        if (early.length && (!cut || (cut.overflow && (oldest < 0 || floor <= oldest)))) {
+            d.reason = "迟到互动超出可核对的历史边界，重选历史范围";
+            d.keep = false;
+        } else if (sum(start) + early.reduce((s,p) => s + p.tokens, 0) > d.budget + d.growth) {
+            d.reason = "超过上限，开始新缓存周期";
+            d.keep = false;
+        }
+        if (!d.keep) start = base;
+        else if (cut) d.momentCut = { ...cut, carried: early.map(id) };
+    }
     // A cut through an assistant group / tool exchange must move back to the initiating user.
     const safe = (i: number) => {
         if (i === 0) return true;
@@ -181,6 +215,26 @@ export function chooseStart(d: Draft, pool: Item[], history: ChatMessage[], base
         }
     }
     if (d.enabled && (start >= pool.length || !safe(start))) { d.failed = true; return skip("无安全分组边界") }
+    // A committed interaction can first become visible in another tab after B
+    // was sent (or have an earlier timestamp after clock correction). Preserve
+    // only membership of the bounded, covered part, never the old text.
+    if (d.enabled && !d.keep && !d.implicit) {
+        const excluded = pool.slice(0, start).filter(isBatch).map(id);
+        d.momentCut = { excluded: excluded.slice(-128), overflow: excluded.length > 128, previous: ids[start - 1] };
+    }
+    const startId = ids[start];
+    if (d.keep && old && !d.implicit) {
+        const stop = ids.indexOf(old.end);
+        const known = new Set(old.momentPrefix);
+        const late = early.concat(pool.slice(start, stop).filter(p => isBatch(p) && !known.has(id(p))));
+        if (late.length) {
+            const move = new Set(late);
+            const ordered = pool.slice(0, stop + 1).filter(p => !move.has(p)).concat(late);
+            ordered.forEach((p,i) => { pool[i] = p; });
+            start -= early.length;
+            d.movedLateMoment = true;
+        }
+    }
     const selected = pool.slice(start);
     const chats = selected.flatMap(p => p.kind === "history" ? [history[p.msgIdx]] : []);
     d.ids = chats.map(m => fingerprint(["msg", m.id]));
@@ -206,7 +260,7 @@ export function chooseStart(d: Draft, pool: Item[], history: ChatMessage[], base
         }
         finish();
     }
-    d.start = ids[start];
+    d.start = startId;
     if (new Set(ids.slice(start)).size !== selected.length) return skip("历史标识重复");
     // Last complete assistant text before the current input; never mark an unfinished tool exchange.
     const pending = new Set<string>();
@@ -236,6 +290,10 @@ export function chooseStart(d: Draft, pool: Item[], history: ChatMessage[], base
         }
     }
     if (d.enabled && !d.end) return skip("缺少稳定回复");
+    if (d.enabled && d.end) {
+        const covered = selected.slice(0, selected.findIndex(p => p.kind === "history" && id(p) === d.end)).filter(isBatch);
+        if (covered.length) d.momentPrefix = covered.map(id);
+    }
     if (d.observe) {
         let text = 0, events = 0, args = 0, result = 0, meta = 0, count = 0;
         const dream = new Set<string>(), notes: string[] = [];
@@ -379,6 +437,8 @@ export function applyWindow(d: Draft, body: Record<string, unknown>, messages: L
     const at = Date.now();
     const warmReuse = !!d.keep && !!d.old && at - d.old.at < 3_600_000;
     d.proposed ??= { start: d.start, end: d.end, digest, version: d.version, writes: warmReuse ? (d.old?.writes ?? 0) : 0, round: d.round, at,
+        ...(d.momentCut ? { momentCut: d.momentCut } : {}),
+        ...(d.momentPrefix ? { momentPrefix: d.momentPrefix } : {}),
         cycleId: d.keep ? d.old?.cycleId : d.round, cycleStartedAt: d.keep ? d.old?.cycleStartedAt : at };
     if (!d.continuation && warmReuse && !tracking.has(d.round)) {
         tracking.set(d.round, { key: d.key, state: d.proposed });

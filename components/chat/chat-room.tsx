@@ -3418,6 +3418,7 @@ export function ChatRoom({ session, onBack, onDeleted, diagnosticTarget, onDiagn
                     history,
                     {
                         appTags: theaterMode ? ["chat"] : ["chat", "text"],
+                        ordinaryPrivate: !theaterMode,
                         historyJob,
                         trace,
                         signal: generationRun.controller.signal,
@@ -3906,6 +3907,7 @@ export function ChatRoom({ session, onBack, onDeleted, diagnosticTarget, onDiagn
                 const historyJob: import("@/lib/history-window").WindowJob = {};
                 const result = await generateChatCompletion(session, latestMessages, {
                     appTags: theaterMode ? ["chat"] : ["chat", "text"],
+                    ordinaryPrivate: !theaterMode,
                     historyJob,
                     trace,
                     signal: generationRun.controller.signal,

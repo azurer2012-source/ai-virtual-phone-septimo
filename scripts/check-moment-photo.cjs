@@ -101,7 +101,7 @@ async function checkPostTasks() {
         resolveAssemblerInput:async()=>scenario==="missing_character"?null:({input:{},apiConfig:scenario==="missing_api"?null:{},character:{name:"private-name"}}),
         assemblePromptPayload:()=>[], parseActionTags, parseMomentPostResponse, dispatchActions:async actions=>dispatched.push(...actions),
         sendLLMRequest:async(...args)=>{
-            args.at(-1).momentTask.requestId="req-"+(++calls);
+            args.at(-1).backgroundTask.requestId="req-"+(++calls);
             if(scenario==="fail") throw new ChatEngineError("hidden-key");
             if(scenario==="tagged") return "[朋友圈]测试[照片：private-photo][/朋友圈][消息]hello[/消息]";
             return scenario==="invalid"?" ":"private-body[照片：private-photo]";

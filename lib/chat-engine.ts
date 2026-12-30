@@ -352,9 +352,11 @@ export type DebugPromptRequestOptions = {
 };
 
 import { proactiveApi } from "./proactive-api";
+import { privateMomentSnapshot } from "./moments-storage";
 import { beginWindow, type WindowJob } from "./history-window";
 import { beginArgonWindow, describeArgonWindow, isVertexArgon } from "./argon-window";
 type ChatPromptBuildOptions = {
+    ordinaryPrivate?: boolean;
     historyJob?: WindowJob;
     trace?: ChatDiagnosticTrace;
     followUpCount?: number;
@@ -1956,12 +1958,19 @@ export async function buildChatPromptMessages(
     const h = isOfflineMode ? memConfig.shortTermOfflineTokenBudget ?? memConfig.shortTermTokenBudget : memConfig.shortTermTokenBudget;
     const g = isOfflineMode ? memConfig.historyOfflineGrowth ?? 2500 : memConfig.historyOnlineGrowth ?? 1500;
     const active = !!memConfig.historyCache && g > 0 && h > 0 && (config.opusTTL ?? "1h") === "1h";
-    const draft = chatConfig.opusRound && options?.historyJob && (active || memConfig.historyObserve)
+    // Only the ordinary chat and its preview opt in. Other snapshots share their tags.
+    const privateMomentBatches = options?.ordinaryPrivate && resolvedAppId === "chat" &&
+        !session.isGroup && !promptProfile && memConfig.shortTermAllowedSources?.moments !== false
+        ? await privateMomentSnapshot(character.id) : undefined;
+    // Missing data is not a deletion. Send the reduced context without opening
+    // a window or installing a save callback that could penalize the last good B.
+    const completeSnapshot = !privateMomentBatches?.unavailable;
+    const draft = completeSnapshot && chatConfig.opusRound && options?.historyJob && (active || memConfig.historyObserve)
         ? beginWindow(options.historyJob, [userIdentity?.id, character.id, session.id, isOfflineMode, config.id, config.defaultModel],
             [preset?.id, preset?.updatedAt, preset?.opusOnlineEnd, preset?.opusOfflineEnd, config.opusEffort],
             isOfflineMode ? "线下" : "线上", h, g, active, !!memConfig.historyObserve, chatConfig.opusRound) : undefined;
     if (draft) chatConfig.historyDraft = () => draft;
-    const argon = memConfig.argonHistoryWindow && h > 0 && g > 0 && options?.historyJob &&
+    const argon = completeSnapshot && memConfig.argonHistoryWindow && h > 0 && g > 0 && options?.historyJob &&
         resolvedAppId === "chat" && !session.isGroup && !promptProfile && !attachedImages?.length &&
         !options.trace?.proactiveKind && !options.appTags?.some(tag => tag === "followup" || tag === "idle_wake") &&
         isVertexArgon(config)
@@ -1970,7 +1979,7 @@ export async function buildChatPromptMessages(
         : undefined;
     let alternate: ReturnType<typeof prepareShortTermContext> | undefined;
     const { recentBlocks, truncatedHistory, wbActivationContext, unifiedRecentItems } = prepareShortTermContext(character.id, resolvedAppId, {
-        draft: argon?.draft ?? draft, alternative: value => { alternate = value; },
+        privateMomentBatches, draft: argon?.draft ?? draft, alternative: value => { alternate = value; },
         history: argon?.history ?? historyForPrompt,
         offlineMode: isOfflineMode,
         includeDirectChatEntries: isOfflineMode,
@@ -2190,6 +2199,7 @@ export async function generateOfflineChatCompletion(
         session,
         history,
         {
+            ordinaryPrivate: true,
             appTags: ["chat", "offline"],
             excludeOfflineSessionId: session.id,
             historyJob: options?.historyJob,

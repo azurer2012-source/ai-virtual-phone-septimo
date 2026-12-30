@@ -14,6 +14,12 @@ import {
     addMomentPost,
     addMomentComment,
     loadAutoReplyContext,
+    pendingMomentBatch,
+    markNewMomentLike,
+    persistMomentLikes,
+    finishMomentTargets,
+    loadTargetedMomentContext,
+    saveTargetedMomentReply,
     saveAutoReplies,
     findRecentDuplicateMomentPost,
     toggleMomentLike,
@@ -572,16 +578,17 @@ async function generateNPCReactionsViaLLM(
         const posts = loadMomentPosts();
         const p = posts.find(pp => pp.id === post.id);
         if (p) {
+            const previous = p.likes.length;
             for (const name of likeNames) {
                 const { actor } = resolveGeneratedMomentActor(name, "npc_like");
                 if (!isGeneratedActorAllowed(actor)) continue;
                 if (hasSameLike(p.likes, actor)) continue;
-                p.likes.push({
-                    ...actor,
-                    createdAt: new Date().toISOString(),
-                });
+                const like = { ...actor, createdAt: new Date().toISOString() };
+                markNewMomentLike(p, like);
+                p.likes.push(like);
             }
-            saveMomentPosts(posts);
+            if (p.authorType === "character") persistMomentLikes(p.id, p.likes.slice(previous));
+            else saveMomentPosts(posts);
         }
     }
 
@@ -669,6 +676,7 @@ async function generateNPCReactionsViaLLM(
 
         const lines = commentBlock.split("\n").map(l => l.trim()).filter(Boolean);
         const npcCommentBatchStart = Date.now();
+        const privateBatch = pendingMomentBatch(crypto.randomUUID(), npcCommentBatchStart);
         let npcCommentBatchOffset = 0;
         const nextNpcCommentCreatedAt = () => new Date(npcCommentBatchStart + npcCommentBatchOffset++).toISOString();
         for (const line of lines) {
@@ -689,7 +697,7 @@ async function generateNPCReactionsViaLLM(
                     postId: post.id,
                     ...actor,
                     content,
-                    createdAt: nextNpcCommentCreatedAt(),
+                    privateBatch, createdAt: nextNpcCommentCreatedAt(),
                     ...replyTarget,
                 });
                 npcCommentsCreated.push(newComment);
@@ -734,7 +742,7 @@ async function generateNPCReactionsViaLLM(
                 postId: post.id,
                 ...actor,
                 content,
-                createdAt: nextNpcCommentCreatedAt(),
+                privateBatch, createdAt: nextNpcCommentCreatedAt(),
                 ...replyFields,
             } as Parameters<typeof addMomentComment>[0]);
             npcCommentsCreated.push(newComment);
@@ -908,6 +916,7 @@ async function generateTargetedNPCReply(
     character: Character,
     triggeringComment: MomentComment,
     targetNpcName: string,
+    visible: MomentComment[],
 ): Promise<boolean> {
     const resolved = await resolveAssemblerInput(character.id, "npc_reply");
     if (!resolved) return false;
@@ -918,6 +927,7 @@ async function generateTargetedNPCReply(
     const llmMessages = assemblePromptPayload(input);
     llmMessages.push(await buildMomentSnapshotMessage(post, character.id, apiConfig, "moments_npc_reply_data", {
         triggeringCommentIds: [triggeringComment.id],
+        comments: visible,
         prefixLines: [
             `当前扮演的NPC：${targetNpcName}`,
             "以下是这条朋友圈当前在界面上的完整样子。你只需要判断这个NPC是否要回复“本次新互动”里直接回复自己的那条内容。",
@@ -946,20 +956,12 @@ async function generateTargetedNPCReply(
         .replace(/^["\s]+|["\s]+$/g, "")
         .trim();
 
-    if (!cleaned || cleaned.includes("[不回复]")) return false;
+    if (!cleaned || cleaned.includes("[不回复]")) {
+        if (cleaned === "[不回复]") await finishMomentTargets(post.id, character.id, [triggeringComment.id]);
+        return false;
+    }
 
-    const userName = getUserName(character.id);
-    addMomentComment({
-        postId: post.id,
-        authorType: "npc",
-        authorId: `npc_reply_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        authorName: targetNpcName,
-        content: cleaned,
-        replyToCommentId: triggeringComment.id,
-        replyToAuthorId: "user",
-        replyToAuthorType: "user",
-        replyToAuthorName: userName,
-    });
+    if (!await saveTargetedMomentReply(character.id, triggeringComment, targetNpcName, cleaned, getUserName(character.id))) return false;
 
     dispatchMomentsUpdated();
     return true;
@@ -972,7 +974,10 @@ const replyQueues = new Map<string, Promise<boolean>>();
 
 async function triggerCharacterReply(postId: string, characterId: string, ids: string[]): Promise<boolean> {
     const key = "float-reply-" + JSON.stringify([postId, characterId]);
-    const run = () => replyToBatch(postId, characterId, ids);
+    return serializeReply(key, () => replyToBatch(postId, characterId, ids));
+}
+
+async function serializeReply(key: string, run: () => Promise<boolean>): Promise<boolean> {
     if (typeof navigator !== "undefined" && navigator.locks) {
         return navigator.locks.request(key, run);
     }
@@ -985,7 +990,10 @@ async function triggerCharacterReply(postId: string, characterId: string, ids: s
 
 async function replyToBatch(postId: string, characterId: string, ids: string[]): Promise<boolean> {
     const context = await loadAutoReplyContext(postId, characterId, ids);
-    if (!context) return false;
+    if (!context) {
+        await finishMomentTargets(postId, characterId, ids, true);
+        return false;
+    }
     const { post, visible, targets } = context;
     const resolved = await resolveAssemblerInput(characterId, "reply");
     if (!resolved) return false;
@@ -1019,7 +1027,10 @@ async function replyToBatch(postId: string, characterId: string, ids: string[]):
         dispatchActions(other, { characterId, sourceEngine: "moments" })
             .catch(err => console.warn("[Moments] Action dispatch failed:", err));
     }
-    if (cleanText.includes("[不回复]")) return false;
+    if (cleanText.includes("[不回复]")) {
+        if (cleanText.trim() === "[不回复]") await finishMomentTargets(postId, characterId, targets.map(c => c.id));
+        return false;
+    }
 
     // Never pass an unmatched local reply to the global recent-comment search.
     const replies = actions.filter(local);
@@ -1035,17 +1046,16 @@ async function replyToBatch(postId: string, characterId: string, ids: string[]):
         if (!key || !content) continue;
         const matches = visible.filter(c => contentMatchesActionKeyword(c.content, key));
         if (!matches.length) {
-            const named = visible.filter(c => c.authorType === "user"
+            const named = targets.filter(c => c.authorType === "user"
                 ? normalizeIdentityName(user) === normalizeIdentityName(key)
                 : c.authorType === "npc" ? c.authorName === key
                 : chars.some(ch => ch.id === c.authorId && ch.name === key));
-            if (named.some(c => c.authorType === "npc")) {
-                matches.push(...named.filter(c => ids.includes(c.id)));
-            } else if (named.length) matches.push(named[named.length - 1]);
+            matches.push(...named);
         }
         if (matches.length !== 1) continue;
         const target = matches[0];
-        if (target.authorType === "npc" && !targets.some(c => c.id === target.id)) continue;
+        // A content match outside this task must not fall through to nickname matching.
+        if (!targets.some(c => c.id === target.id)) continue;
         drafts.push({ target, content });
     }
     if (!drafts.length) return false;
@@ -1467,12 +1477,15 @@ async function executeReactionTask(task: PendingReaction) {
         case "npc_reply": {
             const ownerChar = chars.find(c => c.id === task.characterId);
             if (!ownerChar || !task.targetNpcName) return;
-            const allComments = loadMomentComments(post.id);
-            const triggeringComment = task.triggeringCommentIds?.[0]
-                ? allComments.find(c => c.id === task.triggeringCommentIds![0])
-                : undefined;
-            if (!triggeringComment) return;
-            const didReply = await generateTargetedNPCReply(post, ownerChar, triggeringComment, task.targetNpcName);
+            const id = task.triggeringCommentIds?.[0];
+            if (!id) return;
+            const name = task.targetNpcName;
+            const key = "float-npc-reply-" + JSON.stringify([post.id, ownerChar.id, id]);
+            const didReply = await serializeReply(key, async () => {
+                const context = await loadTargetedMomentContext(post.id, ownerChar.id, id, name);
+                if (!context) return false;
+                return generateTargetedNPCReply(context.post, ownerChar, context.current, name, context.visible);
+            });
             if (didReply) sendBrowserNotification("朋友圈", { body: `${task.targetNpcName} 回复了你的评论` });
             break;
         }

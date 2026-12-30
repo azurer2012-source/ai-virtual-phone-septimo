@@ -21,7 +21,12 @@ export type MomentPost = {
     createdAt: string;              // ISO date string
 };
 
+// Missing on existing rows: keep them in their original post. A pending batch
+// becomes visible at its fixed deadline even if its task never finishes.
+export type PrivateMomentBatch = { id: string; at: number; pending?: true };
+
 export type MomentLike = {
+    privateBatch?: PrivateMomentBatch;
     authorType: "user" | "character" | "npc";
     authorId: string;
     authorName?: string;            // display name for NPC (no characterId)
@@ -29,6 +34,7 @@ export type MomentLike = {
 };
 
 export type MomentComment = {
+    privateBatch?: PrivateMomentBatch;
     id: string;                     // "mc_timestamp_random"
     postId: string;
     authorType: "user" | "character" | "npc";

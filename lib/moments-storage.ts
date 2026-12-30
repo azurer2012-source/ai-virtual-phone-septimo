@@ -1,11 +1,11 @@
 // lib/moments-storage.ts
 // KV-DB persistence for Moments (朋友圈) feature.
 
-import type { MomentPost, MomentComment, AIMomentSchedule, PendingReaction } from "./moments-types";
+import type { MomentPost, MomentComment, MomentLike, PrivateMomentBatch, AIMomentSchedule, PendingReaction } from "./moments-types";
 import { loadCharacters } from "./character-storage";
 import { kvGet, kvSet, registerKvMigration } from "./kv-db";
 import { DEFAULT_MOMENTS_BILINGUAL_PROMPT } from "./bilingual-prompt-defaults";
-import { canCharacterSeeMomentPost, getVisibleMomentCommentsForCharacter } from "./character-world-storage";
+import { canCharacterSeeMomentPost, getVisibleMomentCommentsForCharacter, getVisibleMomentLikesForCharacter } from "./character-world-storage";
 import {
     initMomentsDb,
     momentsDb,
@@ -125,7 +125,10 @@ export function updateMomentPost(postId: string, patch: Partial<MomentPost>): Mo
     const updated: MomentPost = { ...posts[idx], ...patch, id: posts[idx].id };
     _postsCache = [...posts];
     _postsCache[idx] = updated;
-    dbPutPost(updated);
+    // A stale page editing a post/photo must not replace newly completed likes.
+    if (updated.authorType === "character") {
+        momentsDb.posts.update(postId, patch).catch(err => console.warn("[Moments] edit failed", err));
+    } else dbPutPost(updated);
     return updated;
 }
 
@@ -164,6 +167,160 @@ export function loadMomentComments(postId: string): MomentComment[] {
 // Automatic replies use the committed thread, not a tab's possibly stale cache.
 const MAX_CHARACTER_REPLIES_PER_POST = 5;
 
+const PRIVATE_BATCH_WAIT_MS = 5 * 60_000;
+
+export function pendingMomentBatch(id: string, now = Date.now()): PrivateMomentBatch {
+    return { id, at: now + PRIVATE_BATCH_WAIT_MS, pending: true };
+}
+
+export function markNewMomentLike(post: MomentPost, like: MomentLike) {
+    if (post.authorType !== "character") return;
+    const now = Date.parse(like.createdAt);
+    // Freeze the deadline on each row, including when the first like is later removed.
+    like.privateBatch = post.likes.find(l => l.privateBatch?.pending && l.privateBatch.at > now)?.privateBatch ??
+        pendingMomentBatch(JSON.stringify([like.authorType, like.authorId, like.createdAt]), now);
+}
+
+// Apply like deltas to the committed row, not the whole post cache of a
+// possibly stale tab. A removed or re-liked entry has a different identity.
+export function persistMomentLikes(postId: string, additions: MomentLike[], removed?: MomentLike) {
+    if (!removed && !additions.length) return;
+    void momentsDb.posts.where("id").equals(postId).modify(post => {
+        if (removed) post.likes = post.likes.filter(l => l.authorType !== removed.authorType ||
+            l.authorId !== removed.authorId || l.createdAt !== removed.createdAt);
+        for (const like of additions) {
+            if (post.likes.some(l => l.authorType === like.authorType &&
+                (like.authorType === "npc" ? l.authorName === like.authorName : l.authorId === like.authorId))) continue;
+            const copy = { ...like };
+            markNewMomentLike(post, copy);
+            post.likes.push(copy);
+        }
+    }).catch(err => console.warn("[Moments] like update failed", err));
+}
+
+// Chat can resume in a tab that did not process the replies. Read only the
+// owner's rows from one committed snapshot, without replacing the UI cache.
+export async function privateMomentSnapshot(owner: string) {
+    if (!_hydrated) await hydrateMomentsStorage();
+    try {
+        return await momentsDb.transaction("r", momentsDb.posts, momentsDb.comments, async () => {
+            const posts = (await momentsDb.posts.where("authorId").equals(owner).toArray())
+                .filter(p => p.authorType === "character");
+            const comments = new Map<string, MomentComment[]>(posts.map(p => [p.id, []]));
+            if (posts.length) await momentsDb.comments.where("postId").anyOf([...comments.keys()]).each(c => {
+                comments.get(c.postId)?.push(c);
+            });
+            for (const rows of comments.values()) rows.sort((a,b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+            return { unavailable: false, posts, comments };
+        });
+    } catch {
+        // Do not resurrect a deleted thread from a stale tab on read failure.
+        return { unavailable: true, posts: [], comments: new Map<string, MomentComment[]>() };
+    }
+}
+
+// Called inside the same transaction as the actual replies. No task or model
+// status is persisted. Rows that already timed out keep their original batch.
+async function releaseBatch(post: MomentPost, targets: MomentComment[], replies: MomentComment[],
+    completed?: PrivateMomentBatch) {
+    const now = Date.now();
+    // The deadline controls visibility only. A later decision clears pending
+    // on each target without moving the segment already visible in chat.
+    const stamps = new Map<string, PrivateMomentBatch>();
+    const waiting: MomentComment[] = [];
+    for (const target of targets) {
+        const stamp = target.privateBatch;
+        if (!stamp?.pending) continue;
+        if (stamp.at > now) waiting.push(target);
+        else stamps.set(target.id, { id: stamp.id, at: stamp.at });
+    }
+    const applyTargets = () => {
+        for (const c of loadAllMomentComments()) {
+            const stamp = stamps.get(c.id);
+            if (stamp && c.postId === post.id) c.privateBatch = stamp;
+        }
+    };
+    for (const [id, privateBatch] of stamps) await momentsDb.comments.update(id, { privateBatch });
+    if (!waiting.length && !replies.length && !completed) return stamps.size ? applyTargets : undefined;
+    const batch = completed ?? { id: "done:" + (replies[0] ?? waiting[0]).id, at: now };
+    for (const row of replies) row.privateBatch = batch;
+    for (const row of waiting) {
+        stamps.set(row.id, batch);
+        await momentsDb.comments.update(row.id, { privateBatch: batch });
+    }
+    const likes = getVisibleMomentLikesForCharacter(post, post.authorId, post.likes)
+        .filter(l => l.privateBatch?.pending && l.privateBatch.at > now);
+    if (likes.length) {
+        for (const like of likes) like.privateBatch = batch;
+        await momentsDb.posts.update(post.id, { likes: post.likes });
+    }
+    // Apply only the stamp after commit. Never replace a concurrent edit.
+    return () => {
+        applyTargets();
+        const local = loadMomentPosts().find(p => p.id === post.id);
+        for (const l of local?.likes ?? []) if (likes.some(x => x.authorType === l.authorType &&
+            x.authorId === l.authorId && x.createdAt === l.createdAt)) l.privateBatch = batch;
+    };
+}
+
+export async function finishMomentTargets(postId: string, owner: string, ids: string[], onlyAtCap = false) {
+    try {
+        const apply = await momentsDb.transaction("rw", momentsDb.posts, momentsDb.comments, async () => {
+            const post = await momentsDb.posts.get(postId);
+            if (!post || post.authorType !== "character" || post.authorId !== owner) return;
+            const rows = await momentsDb.comments.where("postId").equals(postId).toArray();
+            if (onlyAtCap && rows.filter(c => c.authorType === "character" && c.authorId === owner &&
+                c.replyToCommentId).length < MAX_CHARACTER_REPLIES_PER_POST) return;
+            const targets = getVisibleMomentCommentsForCharacter(post, owner, rows).filter(c => ids.includes(c.id));
+            return releaseBatch(post, targets, []);
+        });
+        apply?.();
+    } catch { /* The original deadline still releases the visible facts. */ }
+}
+
+// Only the post owner's automatic task (or its direct NPC route) owns
+// this decision. Other characters and legacy comments keep their own rules.
+function processed(post: MomentPost, owner: string, target: MomentComment) {
+    return post.authorType === "character" && post.authorId === owner &&
+        !!target.privateBatch && !target.privateBatch.pending;
+}
+
+async function targetedContext(postId: string, owner: string, id: string, name: string) {
+    const post = await momentsDb.posts.get(postId);
+    if (!post || post.authorType !== "character" || post.authorId !== owner) return;
+    const thread = await momentsDb.comments.where("postId").equals(post.id).toArray();
+    const visible = getVisibleMomentCommentsForCharacter(post, owner, thread);
+    const current = visible.find(c => c.id === id);
+    if (!current || current.authorType !== "user" || current.replyToAuthorType !== "npc" ||
+        processed(post, owner, current) ||
+        thread.some(c => c.replyToCommentId === id && c.authorType === "npc" && c.authorName === name)) return;
+    return { post, current, visible };
+}
+
+export function loadTargetedMomentContext(postId: string, owner: string, id: string, name: string) {
+    return momentsDb.transaction("r", momentsDb.posts, momentsDb.comments, () => targetedContext(postId, owner, id, name));
+}
+
+export async function saveTargetedMomentReply(owner: string, target: MomentComment, name: string, content: string, userName: string) {
+    const result = await momentsDb.transaction("rw", momentsDb.posts, momentsDb.comments, async () => {
+        const context = await targetedContext(target.postId, owner, target.id, name);
+        if (!context) return;
+        const { post, current } = context;
+        const row: MomentComment = {
+            id: generateId("mc"), postId: post.id, createdAt: new Date().toISOString(), authorType: "npc",
+            authorId: generateId("npc_reply"), authorName: name, content, replyToCommentId: current.id,
+            replyToAuthorId: "user", replyToAuthorType: "user", replyToAuthorName: userName,
+        };
+        const apply = await releaseBatch(post, [current], [row]);
+        await momentsDb.comments.add(row);
+        return { row, apply };
+    });
+    if (!result) return false;
+    result.apply?.();
+    _commentsCache = [...loadAllMomentComments(), result.row];
+    return true;
+}
+
 async function replyContext(postId: string, characterId: string, ids: string[]) {
     const post = await momentsDb.posts.get(postId);
     if (!post) return;
@@ -174,7 +331,7 @@ async function replyContext(postId: string, characterId: string, ids: string[]) 
     const answered = new Set(replies.map(c => c.replyToCommentId));
     const visible = getVisibleMomentCommentsForCharacter(post, characterId, comments);
     const targets = visible.filter(c => ids.includes(c.id) &&
-        (c.authorType === "user" || (c.authorType === "npc" && !answered.has(c.id))));
+        (c.authorType === "user" || c.authorType === "npc") && !answered.has(c.id) && !processed(post, characterId, c));
     if (targets.length) return { post, visible, targets, remaining };
 }
 
@@ -184,6 +341,7 @@ export function loadAutoReplyContext(postId: string, characterId: string, ids: s
 
 export async function saveAutoReplies(postId: string, characterId: string, ids: string[],
     drafts: { target: MomentComment; content: string }[]) {
+    let apply: (() => void) | undefined;
     const saved = await momentsDb.transaction("rw", momentsDb.posts, momentsDb.comments, async () => {
         const context = await replyContext(postId, characterId, ids);
         const rows: MomentComment[] = [];
@@ -191,10 +349,11 @@ export async function saveAutoReplies(postId: string, characterId: string, ids: 
         const seen = new Set<string>();
         for (const draft of drafts) {
             if (rows.length >= context.remaining) break;
-            const target = context.visible.find(c => c.id === draft.target.id);
+            const target = context.targets.find(c => c.id === draft.target.id);
             if (!target || target.authorType !== draft.target.authorType || target.authorId !== draft.target.authorId) continue;
+            // Re-read targets exclude prior commits, not multiple user lines in this response.
             if (target.authorType === "npc") {
-                if (seen.has(target.id) || !context.targets.some(c => c.id === target.id)) continue;
+                if (seen.has(target.id)) continue;
                 seen.add(target.id);
             }
             rows.push({
@@ -204,9 +363,18 @@ export async function saveAutoReplies(postId: string, characterId: string, ids: 
                 replyToAuthorId: target.authorId, replyToAuthorName: target.authorName,
             });
         }
-        if (rows.length) await momentsDb.comments.bulkAdd(rows);
+        if (rows.length) {
+            if (context.post.authorType === "character" && context.post.authorId === characterId) {
+                apply = await releaseBatch(context.post, context.targets, rows);
+            } else if (context.post.authorType === "character") {
+                const batch = pendingMomentBatch(rows[0].id);
+                for (const row of rows) row.privateBatch = batch;
+            }
+            await momentsDb.comments.bulkAdd(rows);
+        }
         return rows;
     });
+    apply?.();
     if (saved.length) _commentsCache = [...loadAllMomentComments(), ...saved];
     return saved;
 }
@@ -217,8 +385,28 @@ export function addMomentComment(comment: Omit<MomentComment, "id" | "createdAt"
         id: generateId("mc"),
         createdAt: comment.createdAt ?? new Date().toISOString(),
     };
+    const post = loadMomentPosts().find(p => p.id === comment.postId);
+    if (post?.authorType === "character") {
+        newComment.privateBatch ??= pendingMomentBatch(newComment.id);
+        if (comment.authorType !== "character" && comment.replyToAuthorType !== "npc" &&
+            loadMomentComments(post.id).filter(c => c.authorType === "character" && c.authorId === post.authorId &&
+                c.replyToCommentId).length >= MAX_CHARACTER_REPLIES_PER_POST) {
+            newComment.privateBatch = { id: "cap:" + newComment.privateBatch.id,
+                at: newComment.privateBatch.at - PRIVATE_BATCH_WAIT_MS };
+        }
+    } else delete newComment.privateBatch;
     _commentsCache = [...loadAllMomentComments(), newComment];
-    dbPutComment(newComment);
+    const completed = newComment.privateBatch;
+    if (completed && !completed.pending && post?.authorType === "character") {
+        // At the cap the new target is already complete. Include waiting likes
+        // atomically, before a chat can see the new batch.
+        void momentsDb.transaction("rw", momentsDb.posts, momentsDb.comments, async () => {
+            const current = await momentsDb.posts.get(post.id);
+            if (!current) return;
+            await momentsDb.comments.add(newComment);
+            return releaseBatch(current, [], [], completed);
+        }).then(apply => apply?.()).catch(err => console.warn("[Moments] capped comment failed", err));
+    } else dbPutComment(newComment);
     return newComment;
 }
 
@@ -237,7 +425,8 @@ export function updateMomentComment(commentId: string, patch: Partial<MomentComm
     };
     _commentsCache = [...comments];
     _commentsCache[idx] = updated;
-    dbPutComment(updated);
+    const { id: _id, postId: _post, createdAt: _at, privateBatch: _batch, ...changes } = patch;
+    momentsDb.comments.update(commentId, changes).catch(err => console.warn("[Moments] edit failed", err));
     return updated;
 }
 
@@ -281,16 +470,16 @@ export function toggleMomentLike(
     );
 
     if (existingIdx >= 0) {
-        post.likes.splice(existingIdx, 1);
-        dbPutPost(post); // post is a live ref into the cache; persist just this row
+        const [removed] = post.likes.splice(existingIdx, 1);
+        if (post.authorType === "character") persistMomentLikes(postId, [], removed);
+        else dbPutPost(post);
         return false; // unliked
     } else {
-        post.likes.push({
-            authorType,
-            authorId,
-            createdAt: new Date().toISOString(),
-        });
-        dbPutPost(post);
+        const like = { authorType, authorId, createdAt: new Date().toISOString() };
+        markNewMomentLike(post, like);
+        post.likes.push(like);
+        if (post.authorType === "character") persistMomentLikes(postId, [like]);
+        else dbPutPost(post);
         return true; // liked
     }
 }

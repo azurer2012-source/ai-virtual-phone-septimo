@@ -6,7 +6,10 @@ import { chooseStart, type HistoryDraft } from "./history-window";
 
 import { isReadingDiscussMessage, isSystemInstructionMessage, loadChatSessions, loadChatMessages, type ChatMessage, type ChatSession } from "./chat-storage";
 import { buildGroupAdminBracketText } from "./group-admin";
-import { loadMomentPosts, loadMomentComments } from "./moments-storage";
+import { loadMomentPosts, loadMomentComments, type privateMomentSnapshot } from "./moments-storage";
+import { privateMomentEvents } from "./private-moment-batches";
+
+type PrivateMoments = true | Awaited<ReturnType<typeof privateMomentSnapshot>>;
 import { loadCharacters } from "./character-storage";
 import { resolveUserIdentity } from "./settings-storage";
 import { loadMemoryConfig } from "./memory-storage";
@@ -164,6 +167,7 @@ function formatDiaryEntryForTimeline(entry: DiaryEntry, timeAware: boolean, time
 export function loadNativeTimeline(
     characterId: string,
     options?: {
+        privateMomentBatches?: PrivateMoments;
         afterTimestamp?: string;
         forSummarization?: boolean;
         chatSnapshot?: { sessions: ChatSession[]; messages: ChatMessage[]; offlineEntries: ReturnType<typeof loadChatOfflineProjectionEntries> };
@@ -401,14 +405,22 @@ export function loadNativeTimeline(
     }
 
     // ── Moments posts & comments (grouped by post) ──
-    // Each post + its comments become ONE timeline entry.
-    const posts = loadMomentPosts();
+    // Old rows retain their exact combined post and timestamp, including on upgrade.
+    const split = options?.appId === "chat" && !options.forSummarization && options.privateMomentBatches;
+    const snapshot = split && split !== true ? split : undefined;
+    const posts = snapshot ? [...loadMomentPosts().filter(p => p.authorType !== "character" || p.authorId !== characterId),
+        ...snapshot.posts] : split ? [...loadMomentPosts()] : loadMomentPosts();
+    if (split) posts.sort((a,b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
     for (const post of posts) {
         if (!canCharacterSeeMomentPost(post, characterId)) continue;
         const isCharPost = post.authorId === characterId;
         const isUserPost = post.authorType === "user";
-        const comments = getVisibleMomentCommentsForCharacter(post, characterId, loadMomentComments(post.id));
-        const likes = getVisibleMomentLikesForCharacter(post, characterId, post.likes);
+        const separate = split && isCharPost && !isUserPost;
+        const visibleComments = getVisibleMomentCommentsForCharacter(post, characterId,
+            snapshot?.comments.get(post.id) ?? loadMomentComments(post.id));
+        const visibleLikes = getVisibleMomentLikesForCharacter(post, characterId, post.likes);
+        const comments = separate ? visibleComments.filter(c => !c.privateBatch) : visibleComments;
+        const likes = separate ? visibleLikes.filter(l => !l.privateBatch) : visibleLikes;
         const filteredComments = options?.afterTimestamp
             ? comments.filter(c => c.createdAt > options.afterTimestamp!)
             : comments;
@@ -521,6 +533,10 @@ export function loadNativeTimeline(
                 comments: structuredComments,
             },
         });
+        if (separate) {
+            entries.push(...privateMomentEvents(post, visibleComments, visibleLikes, authorName,
+                resolveCommentName, resolveLikeName, timeAware, timestampOptions));
+        }
     }
 
     // ── Story projections ──
@@ -933,6 +949,7 @@ export function prepareShortTermContext(
     characterId: string,
     appId: string,
     options?: {
+        privateMomentBatches?: PrivateMoments;
         draft?: HistoryDraft;
         alternative?: (value: ReturnType<typeof prepareShortTermContext>) => void;
         userName?: string;
@@ -953,6 +970,7 @@ export function prepareShortTermContext(
 } {
     const timeAware = resolvePromptTimeAware(options?.timeAware);
     let timeline = loadNativeTimeline(characterId, {
+        privateMomentBatches: options?.privateMomentBatches,
         userName: options?.userName,
         appId: appId as import("./settings-types").ContentAppId,
         excludeOfflineSessionId: options?.excludeOfflineSessionId,
@@ -1194,7 +1212,7 @@ export function prepareShortTermContext(
     if (options?.draft) {
         const selected = chooseStart(options.draft, pool, history, startIdx);
         if (options.draft.implicit) return options.draft.proposed && selected !== startIdx ? buildSlice(selected) : baseline;
-        if (selected !== startIdx && options.draft.end) options.alternative?.(buildSlice(selected));
+        if ((selected !== startIdx || options.draft.movedLateMoment) && options.draft.end) options.alternative?.(buildSlice(selected));
     }
     return baseline;
 }

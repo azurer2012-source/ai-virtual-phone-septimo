@@ -390,6 +390,7 @@ export function DebugPromptPanel() {
                     });
                 } else {
                     await previewPromptRequestSnapshot(activeChatSession, offlineHistory, {
+                        ordinaryPrivate: true,
                         appTags: ["chat", "offline"],
                         excludeOfflineSessionId: activeChatSession.id,
                     });
@@ -404,7 +405,7 @@ export function DebugPromptPanel() {
                         latestMessages,
                         followUpMode
                             ? { followUpAuto: true, appTags: ["chat", "text", "followup"] }
-                            : { appTags: ["chat", "text"] }
+                            : { ordinaryPrivate: true, appTags: ["chat", "text"] }
                     );
                 }
             }
