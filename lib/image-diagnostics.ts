@@ -1,4 +1,4 @@
-import { openDiagnosticDatabase } from "./chat-diagnostic-trace";
+import { openDiagnosticDatabase, type ChatDiagnostic } from "./chat-diagnostic-trace";
 import type { PhotoTrace } from "./moment-photo-log";
 
 export type ImageDiagnosticTarget =
@@ -15,6 +15,27 @@ export type ImageDiagnostic = ImageDiagnosticTarget & {
     outcome: ImageOutcome | "unconfirmed";
     stages: { name: string; http?: number; elapsed: number }[];
 };
+
+// Page-local only. A failed first write leaves no database row to match.
+type FailedWrite = ImageDiagnosticTarget & { roundId?: string };
+const failedWrites: FailedWrite[] = [];
+export function imageDiagnosticWriteFailed(scope?: {
+    imageTarget?: ImageDiagnosticTarget;
+    sessionId?: string;
+    messageId?: string;
+    rounds?: ChatDiagnostic[];
+}) {
+    if (!scope) return failedWrites.length > 0;
+    const { imageTarget, sessionId, messageId, rounds } = scope;
+    return failedWrites.some(target => {
+        if (imageTarget) return target.kind === imageTarget.kind && target.sessionId === imageTarget.sessionId &&
+            target.objectId === imageTarget.objectId;
+        if (target.kind !== "chat") return false;
+        if (target.sessionId === sessionId && target.objectId === messageId) return true;
+        return !!rounds?.some(round => round.sessionId === target.sessionId &&
+            (round.id === target.roundId || round.outputIds.includes(target.objectId)));
+    });
+}
 
 const retention = 7 * 86400_000;
 const allowedStages = new Set([
@@ -43,13 +64,24 @@ export function startImageDiagnostic(target: ImageDiagnosticTarget, manual: bool
         ...target, id: crypto.randomUUID(), at: Date.now(), manual, roundId,
         attempt: 1, outcome: "pending", stages: [],
     };
+    function reportWriteFailure() {
+        const { kind, sessionId, objectId } = target;
+        if (failedWrites.some(row => row.kind === kind && row.sessionId === sessionId &&
+            row.objectId === objectId && row.roundId === entry.roundId)) return;
+        failedWrites.push({ ...target, roundId: entry.roundId });
+    }
     let storage: IDBDatabase | undefined;
     const persist = () => {
-        try { storage?.transaction("images", "readwrite").objectStore("images").put(entry); }
-        catch { /* Image generation does not depend on diagnostics. */ }
+        if (!storage) return;
+        try {
+            const tx = storage.transaction("images", "readwrite");
+            tx.onabort = reportWriteFailure;
+            tx.objectStore("images").put(entry);
+        } catch { reportWriteFailure(); }
     };
     void openDiagnosticDatabase().then(db => {
         const tx = db.transaction("images", "readwrite");
+        tx.onabort = reportWriteFailure;
         const store = tx.objectStore("images");
         const existing = store.index("object").getAll([target.kind, target.sessionId, target.objectId]);
         existing.onsuccess = () => {
@@ -77,7 +109,7 @@ export function startImageDiagnostic(target: ImageDiagnosticTarget, manual: bool
             };
         };
         tx.oncomplete = () => { storage = db; persist(); };
-    }).catch(() => undefined);
+    }).catch(reportWriteFailure);
     const trace: PhotoTrace = (name, status) => {
         if (!allowedStages.has(name) || entry.stages.length >= 48) return;
         entry.stages.push({

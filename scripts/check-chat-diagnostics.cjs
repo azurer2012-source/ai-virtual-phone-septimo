@@ -64,6 +64,32 @@ window.onerror = message => finish("FAIL " + message);
         check(failed?.proactiveFailureSeen === true && !isUnreadProactiveFailure(failed), "read mark lost after refresh");
         check(proactive.filter(isUnreadProactiveFailure).length === 1, "viewing an older failure hid a new one");
         check(!(JSON.stringify(images).includes("sentinel-")), "image storage retained private content");
+        const { imageDiagnosticWriteFailed } = require("./image-diagnostics");
+        check(!imageDiagnosticWriteFailed(), "unexpected image diagnostic storage failure");
+        const db = await require("./chat-diagnostic-trace").openDiagnosticDatabase();
+        const transaction = db.transaction;
+        db.transaction = function (...args) {
+            const tx = transaction.apply(this, args);
+            if (args[0] === "images" && args[1] === "readwrite") queueMicrotask(() => tx.abort());
+            return tx;
+        };
+        try {
+            const blocked = startImageDiagnostic({kind:"moment",sessionId:"",objectId:"blocked"},false);
+            blocked.trace("准备配图");
+            blocked.finish("complete");
+            const chat = startImageDiagnostic({kind:"chat",sessionId:"scope-a",objectId:"photo"},false,"scope-round");
+            chat.finish("failed");
+            for (let i = 0; i < 50 && !imageDiagnosticWriteFailed({sessionId:"scope-a",messageId:"photo"}); i++) await new Promise(r => setTimeout(r, 20));
+            check(imageDiagnosticWriteFailed(), "aborted image diagnostic transaction went unnoticed");
+        } finally { db.transaction = transaction; }
+        check((await loadImageDiagnostics({kind:"moment",sessionId:"",objectId:"blocked"})).length === 0, "aborted attempt persisted");
+        const scoped = (sessionId,messageId) => imageDiagnosticWriteFailed({sessionId,messageId});
+        check(scoped("scope-a","photo") && !scoped("scope-b","photo") && !scoped("scope-a","other"),"wrong chat image failure scope");
+        check(imageDiagnosticWriteFailed({rounds:[{id:"scope-round",sessionId:"scope-a",outputIds:[]}]}),"failed write missing from origin round");
+        check(!imageDiagnosticWriteFailed({rounds:[{id:"scope-round",sessionId:"scope-b",outputIds:["photo"]}]}),"failure crossed sessions");
+        const post = objectId => imageDiagnosticWriteFailed({imageTarget:{kind:"moment",sessionId:"",objectId}});
+        check(post("blocked") && !post("other") && !post("photo"),"wrong post failure scope");
+        check(!(await loadImageDiagnostics({kind:"chat",sessionId:"scope-a",objectId:"photo"})).length,"aborted chat image persisted");
         return finish("PASS");
     }
     await new Promise((resolve, reject) => {

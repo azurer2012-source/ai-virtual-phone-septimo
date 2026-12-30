@@ -1,7 +1,6 @@
 "use client";
 
 import { loadProactivePolicy, saveProactivePolicy, type ProactiveKind, type ProactivePolicy } from "@/lib/proactive-api";
-import { CacheDiagnosticsPanel } from "./cache-diagnostics-panel";
 
 import { useState, useEffect, useMemo, type CSSProperties } from "react";
 import CSSSchemeBar from "@/components/ui/css-scheme-picker";
@@ -72,7 +71,6 @@ import { BINDING_ACCENTS, CONTENT_APP_ACCENTS } from "@/lib/ui-accent-colors";
 
 type UserProfilePanelProps = {
     onClose: () => void;
-    onOpenDiagnosticRequest?: (roundId: string, requestId: string) => void;
     className?: string;
 };
 
@@ -154,7 +152,7 @@ function isBrowserNotificationGranted(): boolean {
 /* ══════════════════════════════════════════
    Main export
    ══════════════════════════════════════════ */
-export function UserProfilePanel({ onClose, onOpenDiagnosticRequest, className }: UserProfilePanelProps) {
+export function UserProfilePanel({ onClose, className }: UserProfilePanelProps) {
     const [showFollowUpEditor, setShowFollowUpEditor] = useState(false);
     const [showApiLog, setShowApiLog] = useState(false);
     const [showStickerManager, setShowStickerManager] = useState(false);
@@ -271,12 +269,7 @@ export function UserProfilePanel({ onClose, onOpenDiagnosticRequest, className }
         );
     }
     if (showApiLog) {
-        return <ApiLogViewer onBack={() => { window.dispatchEvent(new CustomEvent("chat-hide-tabbar", { detail: false })); setShowApiLog(false); }}
-            onOpenDiagnosticRequest={onOpenDiagnosticRequest ? (roundId, requestId) => {
-                window.dispatchEvent(new CustomEvent("chat-hide-tabbar", { detail: false }));
-                setShowApiLog(false);
-                onOpenDiagnosticRequest(roundId, requestId);
-            } : undefined} />;
+        return <ApiLogViewer onBack={() => { window.dispatchEvent(new CustomEvent("chat-hide-tabbar", { detail: false })); setShowApiLog(false); }} />;
     }
     if (showCSSEditor) {
         return <ChatCSSEditor onBack={() => { setShowCSSEditor(false); }} />;
@@ -707,9 +700,8 @@ function FollowUpSettingsEditor({ onBack }: { onBack: () => void }) {
 /* ══════════════════════════════════════════
    API Log Viewer (sub-page)
    ══════════════════════════════════════════ */
-function ApiLogViewer({ onBack, onOpenDiagnosticRequest }: {
+function ApiLogViewer({ onBack }: {
     onBack: () => void;
-    onOpenDiagnosticRequest?: (roundId: string, requestId: string) => void;
 }) {
     const [logs, setLogs] = useState<DebugInfo[]>([]);
     const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -777,7 +769,6 @@ function ApiLogViewer({ onBack, onOpenDiagnosticRequest }: {
             ) : undefined}
         >
             <div className="page-menu">
-                <CacheDiagnosticsPanel onOpenRequest={onOpenDiagnosticRequest} />
                 {logs.length === 0 ? (
                     <div className="ui-empty">
                         <span className="menu-desc">还没有 API 调用记录</span>

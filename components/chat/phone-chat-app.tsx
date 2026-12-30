@@ -68,7 +68,6 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
     const [fromDiagnostics, setFromDiagnostics] = useState(false);
     const [diagnosticPostId, setDiagnosticPostId] = useState<string>();
     const [diagnosticTarget, setDiagnosticTarget] = useState<DiagnosticMessageTarget>();
-    const [diagnosticRequest, setDiagnosticRequest] = useState<{ roundId: string; requestId: string }>();
 
     // Hydrate IndexedDB → in-memory caches on mount
     useEffect(() => {
@@ -266,7 +265,6 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
         inline={!imageTarget}
         away={!imageTarget && (!!activeSession || activeTab !== "messages")}
         onClose={() => imageTarget ? setImageDiagnosticTarget(undefined) : setShowDiagnostics(false)}
-        initialRequest={imageTarget ? undefined : diagnosticRequest}
         onlyAnomalies={diagnosticAnomaliesOnly}
         onAnomalyFilterChange={setDiagnosticAnomaliesOnly}
         canOpenProactiveSession={round => !!(resolveDiagnosticSession(round.sessionId, round) || diagnosticCharacterContact(round))}
@@ -332,7 +330,6 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
                     diagnostics={showDiagnostics && renderDiagnostics()}
                     onCloseDiagnostics={() => setShowDiagnostics(false)} onOpenDiagnostics={() => {
                     setImageDiagnosticTarget(undefined);
-                    setDiagnosticRequest(undefined);
                     setShowDiagnostics(true);
                 }} />
                 </div>}
@@ -362,13 +359,7 @@ export const PhoneChatApp = memo(function PhoneChatApp({ onClose, initialSession
                         setImageDiagnosticTarget({ kind: "moment", sessionId: "", objectId: postId });
                     }}
                 />}
-                {activeTab === "me" && <UserProfilePanel onClose={() => setActiveTab("messages")}
-                    onOpenDiagnosticRequest={(roundId, requestId) => {
-                        setActiveTab("messages");
-                        setImageDiagnosticTarget(undefined);
-                        setDiagnosticRequest({ roundId, requestId });
-                        setShowDiagnostics(true);
-                    }} />}
+                {activeTab === "me" && <UserProfilePanel onClose={() => setActiveTab("messages")} />}
             </div>
 
             {/* Bottom Navigation Bar — hide when inside a chat room */}

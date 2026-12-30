@@ -4,7 +4,9 @@ import { Bell, ChevronDown, ChevronUp, Database, ImageIcon, ListChecks, Messages
 import { useEffect, useLayoutEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { diagnosticsForMessage, isUnreadProactiveFailure, loadChatDiagnostics, markProactiveFailuresSeen, type ChatDiagnostic, type DiagnosticMessageTarget, type DiagnosticMode } from "@/lib/chat-diagnostic-trace";
 import { getCacheDiagnostics, getOpusLedger } from "@/lib/cache-diagnostics";
-import { loadMcpDiagnostics } from "@/lib/mcp-diagnostics";
+import { photoLogs, clearPhotoLogs } from "@/lib/moment-photo-log";
+import { imageDiagnosticWriteFailed } from "@/lib/image-diagnostics";
+import { loadMcpDiagnostics, type McpDiagnostic } from "@/lib/mcp-diagnostics";
 import { readPhotoDiagnostics } from "@/lib/moment-photo";
 import type { ImageDiagnostic, ImageDiagnosticTarget } from "@/lib/image-diagnostics";
 import { CacheDiagnosticsPanel } from "./cache-diagnostics-panel";
@@ -69,10 +71,11 @@ function requestAlert(steps: ChatDiagnostic["steps"]) {
 
 const sectionIcons = { cache: Database, requests: MessagesSquare, tools: Wrench, background: ListChecks, images: ImageIcon, proactive: Bell };
 
-function DiagnosticSection({ section, title, count, expanded, hasUnreadFailure, onToggle, children }: {
+function DiagnosticSection({ section, title, count, standaloneCount, expanded, hasUnreadFailure, onToggle, children }: {
     section: Section;
     title: string;
     count?: number;
+    standaloneCount?: number;
     expanded: boolean;
     hasUnreadFailure?: boolean;
     onToggle: () => void;
@@ -87,7 +90,10 @@ function DiagnosticSection({ section, title, count, expanded, hasUnreadFailure, 
                 <span className="menu-icon" aria-hidden="true"><Icon size={17} /></span>
                 <span className="menu-label-group"><span className="menu-label">{title}</span></span>
                 {hasUnreadFailure && <span className="chat-diagnostics-failure-badge" role="img" aria-label="未查看的失败">!</span>}
-                {count !== undefined && <span className="chat-diagnostics-section-count">{count} {section === "images" ? "次尝试" : section === "background" ? "项" : "轮"}</span>}
+                {count !== undefined && <span className="chat-diagnostics-section-count">
+                    {count || !standaloneCount ? <>{count} {section === "images" ? "次尝试" : section === "background" ? "项" : "轮"}</> : null}
+                    {!!standaloneCount && <>{count ? " · " : ""}{standaloneCount} 条独立错误</>}
+                </span>}
                 <span className="menu-right" aria-hidden="true">{expanded ? <ChevronUp size={16} /> : <ChevronDown size={16} />}</span>
             </button>
             <div id={contentId} className="chat-diagnostics-section-content" hidden={!expanded}>
@@ -97,13 +103,54 @@ function DiagnosticSection({ section, title, count, expanded, hasUnreadFailure, 
     );
 }
 
-export function ChatDiagnosticsDialog({ inline = false, away = false, sessionId, mode, messageId, initialRequest, onlyAnomalies = true, onAnomalyFilterChange, onClose, onJump, onJumpToSession, canOpenProactiveSession, exists, sessionLabel, imageTarget, onImageJump, imageExists }: {
+function LegacyPhotoLogs() {
+    const [rows, setRows] = useState(() => {
+        try { return photoLogs().reverse(); } catch { return null; }
+    });
+    const [failed, setFailed] = useState(false);
+    if (rows?.length === 0) return null;
+    return <details className="chat-diagnostics-entry">
+        <summary>旧版朋友圈配图记录{rows ? " · " + rows.length + " 条" : "读取失败"}</summary>
+        <p>可能与上方记录重复，不计入尝试次数。收到响应头不代表已出图。</p>
+        {rows?.map((row, i) => <details key={i}>
+            <summary>{new Date(row.time).toLocaleString()} · {row.manual ? "手动" : "自动"}</summary>
+            <p>{row.steps.join(" → ")}</p>
+        </details>)}
+        <button type="button" className="ui-btn" onClick={() => {
+            try { clearPhotoLogs(); setRows([]); } catch { setFailed(true); }
+        }}>仅清除旧版配图记录</button>
+        {failed && <p role="alert">清除失败，请检查浏览器存储权限。</p>}
+    </details>;
+}
+
+const mcpHints: Record<string, string> = {
+    expired: "响应提示可能已过期（expired）", invalid_token: "Token 无效（invalid_token）",
+    session: "包含会话提示", "应用登录提示": "应用登录提示",
+};
+
+function mcpMethod(error: McpDiagnostic) {
+    if (error.method === "initialize") return "初始化";
+    if (error.method === "tools/list") return "获取工具列表";
+    if (error.method === "tools/call" && typeof error.tool === "string" && error.tool.trim()) return error.tool;
+    return error.method;
+}
+
+function McpEvidence({ error }: { error: McpDiagnostic }) {
+    return <div>
+        HTTP {error.status} · <bdi className="break-all">{mcpMethod(error)}</bdi> · {error.path} · 鉴权头{error.authorizationPresent ? "有" : "无"}
+        {" · "}会话头{error.sessionPresent ? "有" : "无"} · 响应类型 {error.responseType}
+        {" · "}授权挑战{error.challenge ? "有" : "无"}
+        {error.proxyStage && " · " + error.proxyStage}
+        {Object.entries(mcpHints).map(([key, hint]) => Array.isArray(error.hints) && error.hints.includes(key) && <p key={key}>{hint}</p>)}
+    </div>;
+}
+
+export function ChatDiagnosticsDialog({ inline = false, away = false, sessionId, mode, messageId, onlyAnomalies = true, onAnomalyFilterChange, onClose, onJump, onJumpToSession, canOpenProactiveSession, exists, sessionLabel, imageTarget, onImageJump, imageExists }: {
     inline?: boolean;
     away?: boolean;
     sessionId?: string;
     mode?: DiagnosticMode;
     messageId?: string;
-    initialRequest?: { roundId: string; requestId: string };
     onlyAnomalies?: boolean;
     onAnomalyFilterChange?: (onlyAnomalies: boolean) => void;
     onClose: () => void;
@@ -137,9 +184,9 @@ export function ChatDiagnosticsDialog({ inline = false, away = false, sessionId,
     };
     const [unavailable, setUnavailable] = useState<string[]>([]);
     const [cacheFocus, setCacheFocus] = useState<string>();
-    const [selectedRoundId, setSelectedRoundId] = useState<string | undefined>(initialRequest?.roundId);
-    const [selectedRequestId, setSelectedRequestId] = useState<string | undefined>(initialRequest?.requestId);
-    const [expandedSection, setExpandedSection] = useState<Section | null>(imageTarget ? "images" : initialRequest ? "requests" : null);
+    const [selectedRoundId, setSelectedRoundId] = useState<string | undefined>();
+    const [selectedRequestId, setSelectedRequestId] = useState<string | undefined>();
+    const [expandedSection, setExpandedSection] = useState<Section | null>(imageTarget ? "images" : null);
     const globalView = !sessionId && !imageTarget;
     const [returnNotice, setReturnNotice] = useState("");
     type Bookmark = { section: Section | null; id: string; scroll: number; button: HTMLButtonElement };
@@ -247,11 +294,12 @@ export function ChatDiagnosticsDialog({ inline = false, away = false, sessionId,
                 setPosts(postRows.reverse());
                 setCalendar(calendarRows.reverse());
                 setBackups(backupRows.reverse());
-                if (firstLoad && messageId && !imageTarget && !initialRequest) {
+                if (firstLoad && messageId && !imageTarget) {
                     const failed = matched.flatMap(round => round.steps).find(failedStep);
                     const failedImage = unresolvedImages(imageRows.filter(img => img.kind === "chat" && img.sessionId === sessionId &&
                         (img.objectId === messageId || (!!img.roundId && roundIds.has(img.roundId)))))[0];
-                    setExpandedSection(failed?.kind === "tool" ? "tools" : !failed && failedImage ? "images" : "requests");
+                    const missingImage = imageDiagnosticWriteFailed({ sessionId, messageId, rounds: matched });
+                    setExpandedSection(failed?.kind === "tool" ? "tools" : !failed && (failedImage || missingImage) ? "images" : "requests");
                     setSelectedRequestId(failed?.id ?? failedImage?.id ?? matched[0]?.steps.find(step => step.kind === "request")?.id);
                 }
                 firstLoad = false;
@@ -267,7 +315,17 @@ export function ChatDiagnosticsDialog({ inline = false, away = false, sessionId,
         return () => { active = false; window.clearInterval(interval); };
     }, [sessionId, mode, messageId, imageTarget]);
     const cache = getCacheDiagnostics();
-    const mcpErrors = loadMcpDiagnostics();
+    const mcpErrors = loadMcpDiagnostics().filter(error => error && Number.isInteger(error.status));
+    const unfiltered = globalView && !selectedRoundId;
+    const standalone = unfiltered ? mcpErrors.filter(error => !error.toolStepId ||
+        !rounds?.some(round => round.steps.some(step => step.kind === "tool" && step.id === error.toolStepId))).reverse() : [];
+    const standaloneEvents = standalone.map((error, i) => ({
+        at: Date.parse(error.time),
+        node: <details className="chat-diagnostics-entry" key={"mcp-" + error.time + i}>
+            <summary><span className="font-normal text-[var(--c-danger)]">HTTP {error.status}</span> · MCP · <bdi className="break-all">{mcpMethod(error)}</bdi> · {new Date(error.time).toLocaleString()}</summary>
+            <McpEvidence error={error} />
+        </details>,
+    }));
     const selectedRound = rounds?.find(round => round.id === selectedRoundId);
     const showAnomalies = globalView && onlyAnomalies && !selectedRoundId;
     const visibleRounds = rounds?.filter(round => !selectedRoundId || round.id === selectedRoundId);
@@ -282,6 +340,8 @@ export function ChatDiagnosticsDialog({ inline = false, away = false, sessionId,
     const visibleBackups = !globalView || selectedRoundId ? [] : backups.filter(task =>
         !showAnomalies || (task.state === "running" ? Date.now() - task.at > 60000 : task.state !== "returned"));
     const backgroundCount = visibleTasks.length + visiblePosts.length + visibleCalendar.length + visibleBackups.length;
+    const imageWriteFailed = imageDiagnosticWriteFailed(unfiltered ? undefined :
+        { imageTarget, sessionId, messageId, rounds: visibleRounds });
     const visibleImages = images.filter(image => !selectedRoundId || image.roundId === selectedRoundId);
     const billed = new Set(getOpusLedger().flatMap(group => group.entries.map(item => item.id)));
     const snapshots = new Map(cache.snapshots.map(snapshot => [snapshot.id, snapshot]));
@@ -408,11 +468,7 @@ export function ChatDiagnosticsDialog({ inline = false, away = false, sessionId,
                         {!issue && step.mcpErrors?.map((status, i) => <div key={i}>MCP HTTP {status}</div>)}
                         {errors.length > 0 && <details>
                             <summary>鉴权和代理信息</summary>
-                            {errors.map((error, i) => <div key={i}>
-                                HTTP {error.status} · {error.path} · 鉴权头{error.authorizationPresent ? "有" : "无"}
-                                {" · "}会话头{error.sessionPresent ? "有" : "无"}
-                                {error.proxyStage && ` · ${error.proxyStage}`}
-                            </div>)}
+                            {errors.map((error, i) => <McpEvidence error={error} key={i} />)}
                         </details>}
                         {step.artifactIds?.map((id, index) => exists(target(id))
                             ? <button key={id} type="button" className="ui-btn" onClick={() => onJump(target(id))}>转到工具附件 {index + 1}</button>
@@ -599,7 +655,7 @@ export function ChatDiagnosticsDialog({ inline = false, away = false, sessionId,
 
     const renderIssues = () => {
         const merged = new Set<string>();
-        const events: { at: number; node: ReactNode }[] = [];
+        const events: { at: number; node: ReactNode }[] = [...standaloneEvents];
         for (const round of visibleRounds ?? []) {
             for (const step of roundIssues(round)) {
                 const retry = step && linkedRetry(round.id, step, tasks);
@@ -669,6 +725,7 @@ export function ChatDiagnosticsDialog({ inline = false, away = false, sessionId,
                 <button type="button" className="ui-btn aria-pressed:underline" aria-pressed={onlyAnomalies} onClick={() => onAnomalyFilterChange?.(true)}>最近异常</button>
                 <button type="button" className="ui-btn aria-pressed:underline" aria-pressed={!onlyAnomalies} onClick={() => onAnomalyFilterChange?.(false)}>全部记录</button>
             </div>}
+            {imageWriteFailed && <p role="alert">{unfiltered ? "本页" : imageTarget ? "此帖" : "本轮"}有图片诊断未能保存，请核对原图和扣费后再决定是否重试。</p>}
             {!!unavailable.length && <p role="alert">{unavailable.join("、")}读取失败，当前记录可能不完整。</p>}
             {!visibleRounds ? (unavailable.length ? null : <p>正在读取…</p>) : showAnomalies ? renderIssues() : <>
                 {(imageTarget ? [["images", "图片生成"]] as const : [
@@ -685,6 +742,7 @@ export function ChatDiagnosticsDialog({ inline = false, away = false, sessionId,
                     const count = section === "images" ? visibleImages.length : rows.length;
                     const expanded = expandedSection === section;
                     return <DiagnosticSection section={section} key={section} title={title} count={section === "cache" ? undefined : count}
+                        standaloneCount={section === "tools" ? standalone.length : undefined}
                         expanded={expanded} onToggle={() => toggleSection(section)}
                         hasUnreadFailure={section === "proactive" && unreadProactiveFailures.size > 0}>
                         {expanded && (section === "cache" ? <CacheDiagnosticsPanel
@@ -693,7 +751,7 @@ export function ChatDiagnosticsDialog({ inline = false, away = false, sessionId,
                             focusRequestId={cacheFocus}
                             onOpenRequest={(round, request) => openRequestSection("requests", round, request)}
                             sessionLabel={sessionLabel}
-                            showPauseNotice={false}
+                            showPauseNotice={unfiltered}
                             ordinaryUsage={billedRequestIds => {
                                 const unbilled = rows.map(round => ({ round, steps: stepsInSection(round, "cache").filter(step =>
                                     (!cacheFocus || step.id === cacheFocus) && !billedRequestIds.has(step.id) && (step.usage?.read !== undefined || step.usage?.write !== undefined))
@@ -704,9 +762,14 @@ export function ChatDiagnosticsDialog({ inline = false, away = false, sessionId,
                                     {unbilled.map(({ round, steps }) => renderRound(round, "cache", steps))}
                                 </details>;
                             }}
-                        /> : count === 0 ? (unavailable.length ? null : <p>暂无记录。</p>) : section === "images"
-                            ? visibleImages.map(image => renderImage(image))
-                            : rows.map(round => renderRound(round, section)))}
+                        /> : <>
+                            {section === "tools" && standaloneEvents.map(event => event.node)}
+                            {count === 0 && !(section === "images" && imageWriteFailed) && !(section === "tools" && standalone.length) && !unavailable.length &&
+                                <p>{section === "images" && unfiltered ? "暂无近期图片生成记录。" : "暂无记录。"}</p>}
+                            {section === "images" ? visibleImages.map(image => renderImage(image))
+                                : rows.map(round => renderRound(round, section))}
+                        </>)}
+                        {expanded && unfiltered && section === "images" && <LegacyPhotoLogs />}
                     </DiagnosticSection>;
                 })}
             </>}

@@ -337,7 +337,7 @@ export function ApiSettings() {
                                                     <label className="flex flex-wrap items-center justify-between gap-2"><span>思考强度</span><select className="ui-select" style={{width:"8rem", maxWidth:"100%", minHeight:40}} value={config.opusEffort??"medium"} onChange={e=>updateConfig(config.id,{opusEffort:e.target.value as ApiConfig["opusEffort"]})}>
                                                         {["low","medium","high","xhigh","max"].map(v=><option key={v}>{v}</option>)}
                                                     </select></label>
-                                                    <p className="menu-desc">写入 1 小时缓存按普通输入的 2 倍计价。可在个人资料的缓存诊断查看本页用量。</p>
+                                                    <p className="menu-desc">写入 1 小时缓存按普通输入的 2 倍计价。可在消息 → 诊断 → 全部记录 → 缓存与费用查看本页用量。</p>
                                                 </>}
                                             </section>
                                         )}

@@ -1,6 +1,5 @@
 "use client";
 
-import { photoLogs, clearPhotoLogs, photoLogEvent } from "@/lib/moment-photo-log";
 import { useCallback, useEffect, useMemo, useState, type CSSProperties } from "react";
 import { AlertCircle, Camera, ChevronDown, Image, Info, Plus, RefreshCw, Sparkles, Trash2, Upload } from "lucide-react";
 import type { ImageGenerationSettings as ImageGenerationSettingsType, NovelAiPreset, OpenAiImagePreset } from "@/lib/settings-types";
@@ -332,7 +331,6 @@ export function ImageGenerationSettings() {
                 <h2 className="m-0 mx-2 ts-28 font-bold italic leading-none text-black">Image Generation</h2>
             </div>
 
-            <PhotoDiagnostics />
             <div className="menu-group">
                 <div className="menu-item">
                     <span className="card-icon" style={imageGenerationIconStyle}>
@@ -964,23 +962,4 @@ export function ImageGenerationSettings() {
 
         </div>
     );
-}
-
-function PhotoDiagnostics() {
-    const [rows, setRows] = useState<ReturnType<typeof photoLogs>>([]);
-    useEffect(() => {
-        const refresh = () => setRows(photoLogs().reverse());
-        refresh();
-        window.addEventListener(photoLogEvent, refresh);
-        return () => window.removeEventListener(photoLogEvent, refresh);
-    }, []);
-    return <details className="rounded-xl bg-[var(--c-panel)] p-4 text-sm">
-        <summary className="cursor-pointer font-semibold">朋友圈配图诊断（{rows.length}）</summary>
-        <p className="menu-desc">本机最近 20 次任务。收到响应头不代表已出图，记录中断时请先核对账单。</p>
-        {rows.map(row => <div key={row.id} className="mt-3">
-            <strong>{new Date(row.time).toLocaleString()} · {row.manual ? "手动" : "自动"}</strong>
-            <p className="menu-desc">{row.steps.join(" → ")}</p>
-        </div>)}
-        {rows.length > 0 && <button type="button" className="ui-btn ui-btn-outline mt-3" onClick={clearPhotoLogs}>清除配图记录</button>}
-    </details>;
 }

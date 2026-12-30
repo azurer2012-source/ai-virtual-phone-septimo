@@ -1,6 +1,6 @@
 import { generateImageAsset, IMAGE_REQUEST_TIMEOUT_MS } from "./image-generation-service";
 import { saveChatImageToIndexedDB } from "./chat-asset-storage";
-import { startPhotoLog, type PhotoTrace } from "./moment-photo-log";
+import { type PhotoTrace } from "./moment-photo-log";
 import { loadMomentPosts, updateMomentPost, persistMomentPhoto } from "./moments-storage";
 import type { MomentPost } from "./moments-types";
 import { imageFailureCategory, startImageDiagnostic, loadImageDiagnostics, type ImageDiagnostic, type ImageDiagnosticTarget } from "./image-diagnostics";
@@ -84,9 +84,8 @@ export async function runMomentPhoto(post: MomentPost, description: string, refe
         const current = loadMomentPosts().find(p => p.id === id);
         if (!current || current.photoUrl !== post.photoUrl || (!manual && current.photoUrl))
             return skip("对象已变化，未提交", "帖子已删除或配图已更新，未提交。");
-        const log = startPhotoLog(manual);
         let stage = "准备配图";
-        const trace: PhotoTrace = (step, status) => { stage = step; log(step, status); diagnostic.trace(step, status); };
+        const trace: PhotoTrace = (step, status) => { stage = step; diagnostic.trace(step, status); };
         trace(stage);
         updateMomentPost(id, { photoGenerationStatus: "pending", photoAttemptId: diagnostic.id, photoGenerationError: undefined });
         if (uncertain.delete(id)) window.dispatchEvent(new Event(changed));
@@ -123,7 +122,6 @@ export async function runMomentPhoto(post: MomentPost, description: string, refe
             return updated;
         } catch (err) {
             const cause = imageFailureCategory(err, signal);
-            log(cause);
             diagnostic.trace(cause);
             diagnostic.finish(signal?.aborted ? "cancelled" : "failed");
             const reason = stage + " · " + cause + "。请先核对扣费，再决定是否重试。";

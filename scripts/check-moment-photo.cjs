@@ -8,7 +8,9 @@ function load(name) {
     return imports["./"+name] = exports;
 }
 const imageAttempts = [];
-load("image-diagnostics");
+imports["./chat-diagnostic-trace"] = {openDiagnosticDatabase:async()=>{throw Error("blocked")}};
+const diagnostics = load("image-diagnostics");
+const realDiagnostic = diagnostics.startImageDiagnostic;
 imports["./image-diagnostics"].startImageDiagnostic = (target, manual, roundId) => {
     const item = { ...target, manual, roundId, stages: [] };
     imageAttempts.push(item);
@@ -215,13 +217,13 @@ async function checkPostTasks() {
     };
     await assert.rejects(run(make("server-download")),/图片下载失败/);
     assert.deepEqual(requests.map(r=>r[1]),["POST","POST","GET"]);
-    const steps=log.photoLogs().at(-1).steps.join(" ");
+    const steps=imageAttempts.at(-1).stages.map(s=>s.name+(s.http?" HTTP "+s.http:"")).join(" ");
     assert.match(steps,/站点响应头 HTTP 200.*上游响应 HTTP 200.*图片下载失败 HTTP 502/);
     settings.requestMode="direct";requests=[];
     reply=(_,o)=>o.method==="POST"?Response.json({data:[{url:"https://example.invalid/result"}]}):Promise.reject(new TypeError("cors"));
     await assert.rejects(run(make("download")));
     assert.deepEqual(requests.map(r=>r[1]),["POST","GET"]);
-    assert.doesNotMatch(JSON.stringify(log.photoLogs()),/private-prompt|hidden-key|example.invalid|YWJj/);
+    assert.doesNotMatch(JSON.stringify(imageAttempts.map(item=>item.stages)),/private-prompt|hidden-key|example.invalid|YWJj/);
     settings.requestMode="server";reply=success;
     assert.equal((await api.generateImageFromConfiguredApi({description:"chat"})).mediaRef,"chat-ref");
     requests=[];reply=success;
@@ -240,11 +242,20 @@ async function checkPostTasks() {
     assert.equal(chatRetried.outcome,"complete");
     assert.equal(requests.length,2);
     assert.doesNotMatch(JSON.stringify(imageAttempts),/private-prompt|hidden-key|example.invalid|YWJj/);
+    diagnostics.startImageDiagnostic = realDiagnostic;
+    requests=[];
+    chatMessage={id:"write-blocked",sessionId:"chat-b",mediaType:"image",mediaData:{label:"synthetic",imageGenerationStatus:"pending"}};
+    await generateAndApplyChatGeneratedImage(chatMessage,"c");
+    assert.equal(requests.length,1);
+    assert(diagnostics.imageDiagnosticWriteFailed({sessionId:"chat-b",messageId:"write-blocked"}));
     process.env.NEXT_PUBLIC_IMAGE_GEN_PROXY_URL="https://proxy.invalid";
     requests=[];reply=()=>{throw TypeError("network")};
     await assert.rejects(load("image-generation-service").generateImageAsset({description:"test"}));
     assert.equal(requests.length,1);
     assert.match(requests[0][0],/^https:\/\/proxy\.invalid/);
+    assert.equal(logs.has("float.moment.photo.log.v1"),false);
+    logs.set("float.moment.photo.log.v1", JSON.stringify([{id:"old",time:1,steps:["完成"]}]));
+    assert.equal(log.photoLogs().length,1);
     log.clearPhotoLogs(); assert.equal(log.photoLogs().length,0);
     requests=[]; settings.requestMode="server";
     await checkUnconfirmed();
