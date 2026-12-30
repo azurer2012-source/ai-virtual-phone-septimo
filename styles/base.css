@@ -454,3 +454,73 @@ a {
     animation: none !important;
   }
 }
+
+.fs-restore {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  width: min(334px, 91vw);
+  max-height: calc(94dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom));
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 0;
+  padding: 10px;
+  background: transparent;
+  color: #fff;
+  font-size: 13px;
+  line-height: 1.55;
+  font-family: "Cormorant Garamond", "Source Han Sans SC", "思源黑体", "Noto Sans SC", "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-weight: 300;
+  text-shadow: none;
+  font-variant-numeric: tabular-nums;
+}
+.splash-phone-screen:has(.fs-restore[open]) :is(.fs-splash-title-wrap, .fs-splash-enter, .fs-restore-hint) {
+  visibility: hidden;
+}
+/* Reserve the two-line note and footer so the ring replaces the tapped arrow in place. */
+.fs-restore:has(.fs-restore-ring) > p { min-height: 3.5em; padding-bottom: 53px; box-sizing: content-box; }
+.fs-restore::backdrop {
+  background: rgba(18, 23, 32, .51);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+}
+.fs-restore h2 { outline: none; font-size: 15px; font-weight: 300; letter-spacing: .1em; margin: 0 0 26px; text-align: center; }
+.fs-restore-list { display: grid; gap: 7px; }
+.fs-restore-card {
+  padding: 16px 20px;
+  border: 1px solid #ffffff29;
+  border-radius: 22px;
+  background: linear-gradient(125deg, #ffffff30, #ffffff12), #22263332;
+  box-shadow: inset 0 1px 0 #ffffff12, 0 3px 10px #1118270d;
+  -webkit-backdrop-filter: blur(20px) saturate(1.35);
+  backdrop-filter: blur(20px) saturate(1.35);
+}
+.fs-restore-card[data-muted="true"] { opacity: .53; }
+.fs-restore-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-height: 48px; }
+.fs-restore time { display: block; font-size: 16px; font-weight: 400; word-spacing: .18em; }
+.fs-restore-meta { font-size: 11.5px; opacity: .86; margin-top: 3px; }
+.fs-restore p { margin: 25px auto 0; max-width: 22em; font-size: 11.5px; line-height: 1.75; opacity: .9; text-align: center; text-wrap: balance; }
+.fs-restore button, .fs-restore-ring {
+  display: grid;
+  font: inherit;
+  place-items: center;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  flex-shrink: 0;
+  min-width: 46px;
+  min-height: 46px;
+  border-radius: 24px;
+}
+.fs-restore button:enabled { cursor: pointer; }
+.fs-restore button:focus-visible { outline: 2px solid currentColor; }
+.fs-restore button:active:enabled { background: #ffffff20; }
+.fs-restore-ring { position: relative; font-size: 11.5px; }
+.fs-restore-ring svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+.fs-restore-review { font-size: 12px; margin-top: 10px; border-top: 1px solid #ffffff40; padding-top: 10px; }
+.fs-restore-review button, .fs-restore .fs-restore-reload { padding: 0 18px; background: #ffffff21; margin: 12px auto 0; }
+.fs-restore footer { display: flex; justify-content: center; gap: 16px; margin-top: 7px; }
+.fs-restore footer button { opacity: .75; }
+.fs-restore footer svg { width: 18px; height: 18px; stroke-width: 1.6; }
+.fs-restore footer button:disabled { opacity: .3; }
+.fs-restore-hint { position: absolute; bottom: 20%; left: 50%; transform: translateX(-50%); z-index: 5; background: #faf9f4ed; color: #384052; border-radius: 22px; padding: 8px 14px; white-space: nowrap; }

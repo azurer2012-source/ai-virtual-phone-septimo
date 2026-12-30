@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { ArrowRight } from "lucide-react";
+import { ArrowRight, CloudDownload } from "lucide-react";
 import {
   resolveSplashPeriod,
   SPLASH_PRESETS,
@@ -13,6 +13,8 @@ import { renderSplashMistGlass } from "./splash-mist-webgl";
 interface SplashAnimationProps {
   ready?: boolean;
   exiting?: boolean;
+  onRestore?: () => void;
+  blocked?: boolean;
   onEnter?: () => void;
 }
 
@@ -25,7 +27,7 @@ const PHRASE_GROUPS = [
 export function SplashAnimation({
   ready = true,
   exiting = false,
-  onEnter,
+  onEnter, onRestore, blocked,
 }: SplashAnimationProps) {
   const [period, setPeriod] = useState<SplashPeriod | null>(null);
   const preset = SPLASH_PRESETS[period ?? "day"];
@@ -142,12 +144,19 @@ export function SplashAnimation({
         </h1>
       </div>
 
-      {/* 底部无描边半透明圆形进入按钮 */}
+      {onRestore && (
+        <button type="button" aria-label="拉取备份后进入"
+          className={`fs-splash-enter${ready ? " is-ready" : ""}`}
+          style={{ marginLeft: -32 }} disabled={!ready || exiting || blocked} onClick={onRestore}>
+          <CloudDownload size={18} strokeWidth={1.6} />
+        </button>
+      )}
       <button
         type="button"
         className={`fs-splash-enter${ready ? " is-ready" : ""}`}
         onClick={onEnter}
-        disabled={!ready || exiting}
+        style={{ marginLeft: onRestore ? 32 : 0 }}
+        disabled={!ready || exiting || blocked}
         aria-label="进入桌面"
       >
         <ArrowRight size={18} strokeWidth={1.6} />

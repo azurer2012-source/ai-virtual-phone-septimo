@@ -36,7 +36,7 @@ import {
   saveCloudBackupConfig,
   type CloudBackupConfig,
 } from "@/lib/cloud-backup/config";
-import { getRuntimePwaDisplayMode } from "@/lib/pwa-display-mode";
+import { restoreSummary, standalone as isStandalone } from "@/lib/cloud-backup/restart";
 import { listCloudBackups, loadCloudBackupState, restoreFromCloudManifest, runCloudBackup, type CloudBackupListItem, type CloudBackupState } from "@/lib/cloud-backup/engine";
 import { CloudDownload } from "lucide-react";
 import {
@@ -281,7 +281,7 @@ type RestartNotice = {
  * 覆盖掉。以前只用一条 2.2 秒的 toast 提示「请刷新」，用户基本看不到，改成弹窗。
  */
 function buildRestartMessage(summary: string): string {
-  const standalone = typeof window !== "undefined" && getRuntimePwaDisplayMode() !== "browser";
+  const standalone = isStandalone();
   const howTo = standalone
     ? "请彻底关闭应用（从系统后台任务列表里划掉），然后重新打开。"
     : "请彻底重启应用：点下方按钮，或手动关掉页面重新进入。";
@@ -391,13 +391,12 @@ export function DataManagement({ onNotice }: DataManagementProps) {
       if (restoredCount === 0 && result.errors.length > 0) {
         throw new Error(`云端恢复失败：${result.errors[0]}`);
       }
-      const errorNote = result.errors.length > 0 ? `，${result.errors.length} 项出错` : "";
       const errorDetails = result.errors.length > 0
         ? `\n错误详情：${result.errors.slice(0, 3).join("；")}`
         : "";
       setRestartNotice({
         title: result.errors.length > 0 ? "恢复部分完成，请彻底重启应用" : "恢复完成，请彻底重启应用",
-        summary: `已从云端恢复：新增 ${result.added}，覆盖 ${result.overwritten}，跳过 ${result.skipped}${errorNote}。${errorDetails}`,
+        summary: `已从云端恢复：${restoreSummary(result)}。${errorDetails}`,
       });
     } finally {
       setCloudProgress(null);

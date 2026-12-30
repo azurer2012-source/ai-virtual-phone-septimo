@@ -9,7 +9,8 @@ import { RealityBridgeScheduler } from "@/components/reality-bridge-scheduler";
 import { MediaMaintenanceScheduler } from "@/components/media-maintenance-scheduler";
 import { DesktopShell } from "./desktop-shell";
 import { OfflinePushRevampAnnouncement } from "./offline-push-revamp-announcement";
-import { SplashAnimation } from "./splash-animation";
+import { SplashEntry } from "./splash-entry";
+import { standalone, takeRestore } from "@/lib/cloud-backup/restart";
 import { SPLASH_TRANSITION } from "./splash-config";
 import { MusicProvider } from "@/lib/music-context";
 import { hydrateKvDb, isKvHydrated } from "@/lib/kv-db";
@@ -150,7 +151,7 @@ async function warmBuiltinFonts(shouldStop: () => boolean): Promise<void> {
   await Promise.all(BUILTIN_FONT_LOAD_SPECS.map((spec) => document.fonts.load(spec).catch(() => [])));
 }
 
-function SplashScreen({ ready = false, exiting = false, onEnter }: { ready?: boolean; exiting?: boolean; onEnter?: () => void }) {
+function SplashScreen({ standaloneLaunch, restart, ready = false, exiting = false, onEnter }: { standaloneLaunch: boolean; restart: ReturnType<typeof takeRestore>; ready?: boolean; exiting?: boolean; onEnter?: () => void }) {
   return (
     <main className="app-root splash-root">
       <section
@@ -160,7 +161,7 @@ function SplashScreen({ ready = false, exiting = false, onEnter }: { ready?: boo
         <div className="phone-case">
           <div className="phone-frame">
             <div className="phone-shell splash-phone-screen">
-              <SplashAnimation ready={ready} exiting={exiting} onEnter={onEnter} />
+              <SplashEntry standaloneLaunch={standaloneLaunch} restart={restart} ready={ready} exiting={exiting} onEnter={onEnter} />
             </div>
           </div>
         </div>
@@ -221,6 +222,9 @@ async function prepareDesktopThemeForFirstPaint(): Promise<PreparedDesktopTheme>
 export function MainApp() {
   const [preparedDesktopTheme, setPreparedDesktopTheme] = useState<PreparedDesktopTheme | null>(null);
   const [hydrated, setHydrated] = useState(false);
+  // Capture launch mode before a tap can request temporary fullscreen.
+  const [standaloneLaunch] = useState(standalone);
+  const restart = useRef<ReturnType<typeof takeRestore>>(undefined);
   const [splashDismissed, setSplashDismissed] = useState(false);
   const [splashExiting, setSplashExiting] = useState(false);
   const desktopRef = useRef<HTMLElement>(null);
@@ -246,11 +250,13 @@ export function MainApp() {
     void navigator.storage?.persist?.().catch(() => {});
 
     void (async () => {
+      restart.current ??= takeRestore(standaloneLaunch);
       await hydrateKvDb();
       if (cancelled) return;
       // 水合失败绝不放行：此时所有 KV 数据（设置/绑定/线下记录等）在内存里都是
       // 空的，进入后任何一次保存都会拿空数据整包覆盖 IndexedDB 里的真实历史。
       if (!isKvHydrated()) {
+        restart.current = undefined;
         setKvHydrateFailed(true);
         return;
       }
@@ -267,6 +273,7 @@ export function MainApp() {
       setPreparedDesktopTheme(nextPreparedTheme);
       setHydrated(true);
       if (hasPendingMcpOAuthCallback()) {
+        restart.current = undefined;
         setSplashDismissed(true);
       }
     })();
@@ -288,7 +295,7 @@ export function MainApp() {
       cancelled = true;
       document.removeEventListener("click", tryFullscreen);
     };
-  }, [initAttempt]);
+  }, [initAttempt, standaloneLaunch]);
 
   if (kvHydrateFailed) {
     return (
@@ -332,7 +339,7 @@ export function MainApp() {
       )}
       {!splashDismissed && (
         <div className={`splash-layer${splashExiting ? " is-exiting" : ""}`} style={{ transitionDuration: `${SPLASH_TRANSITION.durationMs}ms` }}>
-          <SplashScreen ready={hydrated} exiting={splashExiting} onEnter={() => {
+          <SplashScreen standaloneLaunch={standaloneLaunch} restart={restart.current} ready={hydrated} exiting={splashExiting} onEnter={() => {
             if (hydrated && !splashExiting) setSplashExiting(true);
           }} />
         </div>

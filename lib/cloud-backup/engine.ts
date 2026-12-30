@@ -228,8 +228,8 @@ function manifestNameToIso(name: string): string {
 }
 
 /** List backups with metadata for the restore UI (newest first). */
-export async function listCloudBackups(config: CloudBackupConfig): Promise<CloudBackupListItem[]> {
-  const manifests = await listCloudManifests(config);
+export async function listCloudBackups(config: CloudBackupConfig, limit?: number): Promise<CloudBackupListItem[]> {
+  const manifests = (await listCloudManifests(config)).slice(0, limit);
   const items: CloudBackupListItem[] = [];
   for (const m of manifests) {
     try {
@@ -666,10 +666,19 @@ async function listObjectsRecursive(config: CloudBackupConfig, prefix: string): 
 }
 
 /** Restore: download a manifest's module objects and import them back. */
+export type RestoreCounts = { added: number; skipped: number; overwritten: number; errors: string[] };
+type RestoreOptions = {
+  overwrite?: boolean;
+  moduleIds?: DataModuleId[];
+  onProgress?: (p: CloudProgress) => void;
+  /** Live totals for callers that need to distinguish interrupted writes. */
+  onWriteStart?: (counts: Readonly<RestoreCounts>) => void;
+};
+
 export async function restoreFromCloudManifest(
   config: CloudBackupConfig,
   manifestName: string,
-  options: { overwrite?: boolean; moduleIds?: DataModuleId[]; onProgress?: (p: CloudProgress) => void } = {},
+  options: RestoreOptions = {},
 ): Promise<{ added: number; skipped: number; overwritten: number; errors: string[] }> {
   return withCloudOperationLock("restore", () => restoreFromCloudManifestInternal(config, manifestName, options));
 }
@@ -677,7 +686,7 @@ export async function restoreFromCloudManifest(
 async function restoreFromCloudManifestInternal(
   config: CloudBackupConfig,
   manifestName: string,
-  options: { overwrite?: boolean; moduleIds?: DataModuleId[]; onProgress?: (p: CloudProgress) => void },
+  options: RestoreOptions,
 ): Promise<{ added: number; skipped: number; overwritten: number; errors: string[] }> {
   const rawOnProgress = options.onProgress ?? (() => {});
   // Remember the last percent so out-of-band events (media downloads inside the
@@ -819,6 +828,7 @@ async function restoreFromCloudManifestInternal(
   let restoreDoneBytes = 0;
   const restorePercent = (fraction: number) => 2 + Math.min(97, 97 * (restoreDoneBytes + fraction) / restoreTotalBytes);
 
+  let startedWriting = false;
   for (const mod of manifest.modules) {
     if (selected && !selected.has(mod.id)) continue;
     const units = mod.sources && mod.sources.length > 0
@@ -896,6 +906,10 @@ async function restoreFromCloudManifestInternal(
           });
         };
         try {
+          if (!startedWriting) {
+            startedWriting = true;
+            options.onWriteStart?.(total);
+          }
           const result = await importSource(payload.sources[sourceIndex], Boolean(options.overwrite), resolver, importProgress);
           total.added += result.added;
           total.skipped += result.skipped;
