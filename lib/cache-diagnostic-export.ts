@@ -130,8 +130,15 @@ export function exportOpusDiagnostics(groups: OpusGroup[], scope: "round" | "vis
 
 type Coverage = NonNullable<NonNullable<CacheSnapshot["history"]>["coverage"]>;
 function exportCoverage(c: Coverage, id: string, snapshots: CacheSnapshot[]) {
+    // No final body was available. Keep window metadata, never expose assembly
+    // measurements as verified wire facts. A later release preserves verification.
+    if (c.verified === undefined) return {
+        budget: num(c.budget), limit: num(c.limit), remaining: num(c.remaining),
+        verified: false, state: "skip", skip: "unverified",
+        opportunity: { action: "skip", reason: "evidence" },
+    };
     const eligible = (s: CacheSnapshot) => s.source?.mode === "offline" && s.source.kind === "initial" &&
-        !s.trigger && s.history?.coverage?.saved && !s.history.coverage.ambiguous &&
+        !s.trigger && s.history?.coverage?.verified && s.history.coverage.saved && !s.history.coverage.ambiguous &&
         s.history.coverage.skip !== "boundary" && s.history.coverage.skip !== "mixed" && !s.history.coverage.retry &&
         s.response?.outcome === "complete" && s.body && s.history.cycleId;
     const current = snapshots.find(s => s.id === id && s.history?.coverage === c && eligible(s));
@@ -150,6 +157,14 @@ function exportCoverage(c: Coverage, id: string, snapshots: CacheSnapshot[]) {
         if (left && right) return left === right;
     };
     return {
+        segments: c.segments?.map(g => ({
+            side: oneOf(g.side, ["before","after","unknown"]), form: oneOf(g.form, ["opening","single","mixed"]),
+            categories: g.categories.map(k => oneOf(k, ["direct","reading","group","moments","offline","other"])),
+            direct: num(g.direct), total: num(g.total), start: num(g.message), end: num(g.message),
+            startBlock: num(g.block), endBlock: num(g.block), utf16: num(g.chars), estimatedTokens: num(g.tokens),
+            reason: oneOf(g.reason, ["mapping","content","opening","wire","window"]),
+        })),
+        verified: c.verified, opportunity: opportunity(id,snapshots),
         budget: num(c.budget), limit: num(c.limit), remaining: num(c.remaining),
         a: num(c.a), aBlock: num(c.aBlock), b: num(c.b), before: num(c.before), after: num(c.after),
         ambiguous: num(c.ambiguous), eventStart: num(c.start), eventEnd: num(c.end),
@@ -161,4 +176,82 @@ function exportCoverage(c: Coverage, id: string, snapshots: CacheSnapshot[]) {
         state: oneOf(c.state, ["observe","skip"]),
         skip: oneOf(c.skip, ["missing","mixed","boundary","retry"]),
     };
+}
+
+// Reconstruct opportunities from the selected snapshots only. No durable C state.
+function opportunity(id: string, snapshots: CacheSnapshot[]) {
+    const current = snapshots.find(s => s.id === id);
+    const usable = (s: CacheSnapshot) => s.body && !s.bodyReleased && s.source?.mode === "offline" &&
+        !s.trigger && s.response?.outcome === "complete" && s.history?.cycleId &&
+        s.history.coverage?.verified && !s.history.coverage.retry;
+    if (!current || !usable(current)) return { action: "skip", reason: "evidence" };
+    const main = (s: CacheSnapshot) => usable(s) && s.source?.kind === "initial" && s.history?.coverage?.saved;
+    const prefix = (s: CacheSnapshot, end: number) => {
+        const { messages, ...params } = s.body!;
+        if (Array.isArray(messages) && messages.length >= end)
+            return JSON.stringify([params, messages.slice(0,end)]);
+    };
+    const preceding = (s: CacheSnapshot, round?: string) => {
+        if (!round || !s.previousCycleRequest) return;
+        const p = snapshots.find(item => item.id === s.previousCycleRequest);
+        if (p && p.opusRound === round && p.sentOrder < s.sentOrder &&
+            p.session === s.session && p.endpoint === s.endpoint && p.model === s.model &&
+            p.history?.cycleId === s.history?.cycleId && main(p) && p.history?.coverage?.savedPair) return p;
+    };
+    // Only a complete chain of empty saved windows back to B can precede the
+    // first observation. A lost candidate, filtered round or conflict closes it.
+    const emptyUntil = (s: CacheSnapshot) => {
+        let cursor = s;
+        while (cursor.history?.coverage?.previousRound) {
+            const prior = preceding(cursor, cursor.history.coverage.previousRound);
+            if (!prior || prior.history?.coverage?.skip !== "missing") return false;
+            cursor = prior;
+        }
+        return cursor.history?.cycleId === cursor.opusRound &&
+            (cursor.history?.state === "built" || cursor.history?.state === "rebuilt");
+    };
+    const assess = (s: CacheSnapshot): Record<string, unknown> => {
+        const c = s.history!.coverage!, f = c.fixed;
+        const tool = s.source?.kind === "tool_result";
+        if (!tool && (!main(s) || !c.savedPair)) return { action: "skip", reason: "unsaved" };
+        if (!tool && c.skip === "missing") {
+            const prior = preceding(s, c.previousRound);
+            if (prior?.history?.coverage?.fixed) return { action: "exit", reason: "candidate_lost" };
+            return { action: "skip", reason: emptyUntil(s) ? "empty" : "chain" };
+        }
+        if (!f || f.blocked || c.guard) return { action: "skip", reason: c.guard ? "guard" :
+            f?.blocked === "plugin" ? "plugin" : c.skip === "mixed" ? "mixed" : "boundary" };
+        const detail = { segment: f.segment, eventEnd: f.end, reply: f.reply,
+            eventEstimatedTokens: c.segments?.[f.segment-1].tokens, incrementEstimatedTokens: f.increment };
+        const round = tool ? s.opusRound : c.previousRound;
+        const prior = preceding(s,round);
+        const old = prior?.history?.coverage, a = old?.fixed;
+        if (!tool && !f.reply && f.adjacent && c.savedPair)
+            return emptyUntil(s) ? { ...detail, action: "observe" } : { ...detail, action: "skip", reason: "chain" };
+        if (!prior || !old || !a) return { ...detail, action: "skip", reason: "missing_previous" };
+        const intervalMs = Date.parse(s.time)-Date.parse(prior.time);
+        const growth = c.size != null && old.size != null ? c.size-old.size : undefined;
+        const sameSource = f.source === a.source;
+        const sameEvent = prefix(prior,a.end) === prefix(s,f.end);
+        const sameInput = f.input === a.input;
+        const sameReply = f.pair && (a.pair ?? old.savedPair) ? f.pair === (a.pair ?? old.savedPair) : undefined;
+        const samePrefix = a.reply && f.reply ? prefix(prior,a.reply) === prefix(s,f.reply) : undefined;
+        const facts = { ...detail, previous: alias("request",prior.id), intervalMs, growth, sameSource, sameEvent,
+            sameReply, sameInput, samePrefix, laterSegmentsOnly: samePrefix && sameSource && sameReply && sameInput &&
+                c.segments?.slice(f.segment).every(g => !!g.message && g.message > f.reply!) };
+        const stop = (reason: string) => ({ ...facts, action: "exit", reason });
+        if (!sameSource || !sameReply || !sameInput) return stop("identity");
+        if (!sameEvent || samePrefix === false) return stop("prefix");
+        if (!(intervalMs >= 0 && intervalMs < 3600000)) return stop("interval");
+        const previous = assess(prior).action;
+        if (!a.reply) {
+            if (tool || previous !== "observe" || !f.adjacent) return stop("sequence");
+            if (!growth || growth < 0 || (c.remaining ?? -1) < 2*growth || (detail.eventEstimatedTokens ?? 0) < 4000)
+                return stop("capacity");
+            return { ...facts, action: "first" };
+        }
+        if (previous !== "first" && previous !== "reuse") return { ...facts, action: "skip", reason: "chain" };
+        return { ...facts, action: "reuse" };
+    };
+    return assess(current);
 }

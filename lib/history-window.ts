@@ -2,7 +2,7 @@ import { estimateTokens } from "./token-counter";
 import type { ChatMessage } from "./chat-storage";
 import type { LlmRequestMessage } from "./llm-provider-adapter";
 
-type Item = { tokens: number } & ({ kind: "entry"; sourceTag: string; entryId: string; length?: number; direct?: boolean; eventText?: string } | { kind: "history"; msgIdx: number });
+type Item = { tokens: number } & ({ kind: "entry"; sourceTag: string; entryId: string; length?: number; direct?: boolean; category?: string; eventText?: string } | { kind: "history"; msgIdx: number });
 // A bounded record of the cut, not a global list of consumed interactions.
 type MomentCut = { excluded: string[]; overflow?: boolean; previous?: string; carried?: string[] };
 type Anchor = { start: string; end: string; digest: string[]; version: string; writes: number; round: string; at: number;
@@ -26,8 +26,8 @@ type Draft = {
     stats?: string; sent?: LlmRequestMessage[]; first?: string[];
     diagnostic?: HistoryWindowDiagnostic;
     implicit?: boolean;
-    events?: Map<number, { count: number; direct: number; expected?: string }>;
-    pendingInput?: boolean;
+    events?: Map<number, { count: number; direct: number; expected?: string; sources: string[]; tags: string[]; categories: string[] }>;
+    rendered?: string[]; pendingInput?: boolean; inputKeys?: string[];
     momentPrefix?: string[];
     momentCut?: MomentCut;
     movedLateMoment?: boolean;
@@ -86,6 +86,9 @@ export function resumeHistory() {
     }
     notifyPause();
 }
+export function isCurrentWindow(d: Draft) {
+    return latest.get(d.key) === d.round;
+}
 export function beginWindow(job: WindowJob, scope: unknown[], version: unknown, mode: string,
     budget: number, growth: number, enabled: boolean, observe: boolean, round: string): Draft {
     const key = prefix + fingerprint(scope);
@@ -107,8 +110,8 @@ job, key, old, version: fingerprint([version, budget, growth]), mode, budget, gr
         }
         d.blocked = failures(key) >= 2;
         latest.set(key, round);
-        job.saved = () => {
-            if (latest.get(key) !== round) return;
+        job.saved = turn => {
+            if (!isCurrentWindow(d)) return;
             latest.delete(key);
             try {
                 const current = read(key);
@@ -122,7 +125,11 @@ job, key, old, version: fingerprint([version, budget, growth]), mode, budget, gr
                         d.proposed.writes = action === "clear" ? 0 : (current.writes ?? 0) + (action === "increment" ? 1 : 0);
                     }
                     localStorage.setItem(key, JSON.stringify(d.proposed));
-                    if (d.diagnostic?.coverage) d.diagnostic.coverage.saved = true;
+                    const coverage = d.diagnostic?.coverage;
+                    if (coverage) {
+                        coverage.saved = true;
+                        if (typeof turn === "string" && turn.trim() && !turn.startsWith("offline_pending_")) coverage.savedPair = pairKey(turn);
+                    }
                     localStorage.removeItem(guardPrefix + key);
                     if (d.proposed.writes >= 2) notifyPause();
                 } else if (d.failed && !d.implicit) {
@@ -241,18 +248,23 @@ export function chooseStart(d: Draft, pool: Item[], history: ChatMessage[], base
     d.size = sum(start);
     if (d.mode === "线下" && !d.implicit && d.enabled) {
         d.pendingInput = chats.at(-1)?.role === "user" && chats.at(-1)?.id?.startsWith("offline_pending_");
+        d.inputKeys = chats.map(m => fingerprint(m.content?.trim()));
         d.events = new Map();
         d.completeReplies = new Set();
         let index = 0;
         const parts: string[] = [];
         const finish = () => {
             const group = d.events!.get(index);
-            if (group?.direct && group.count === parts.length) group.expected = fingerprint(parts.join("\n\n"));
+            if (group && group.count === parts.length) group.expected = fingerprint(parts.join("\n\n"));
             parts.length = 0;
         };
         for (const item of selected) {
             if (item.kind === "history") { finish(); index++; continue }
-            const group = d.events.get(index) ?? { count: 0, direct: 0 };
+            const group = d.events.get(index) ?? { count: 0, direct: 0, sources: [], tags: [], categories: [] };
+            const category = item.direct ? "direct" : item.category ?? "other";
+            group.sources.push(fingerprint([category, id(item)]));
+            group.tags.push(item.sourceTag);
+            group.categories.push(category);
             group.count++;
             if (item.direct) group.direct++;
             if (item.eventText != null) parts.push(item.eventText);
@@ -271,7 +283,7 @@ export function chooseStart(d: Draft, pool: Item[], history: ChatMessage[], base
         if ((!d.keep || d.completeReplies) && i < chats.length - 1 && !pending.size && m.role === "assistant" &&
             !m.nativeToolCalls?.length && m.content?.trim() && !m.isRetracted) {
             if (!d.keep) d.end = d.ids[i];
-            if (m.id?.endsWith("_assistant")) d.completeReplies?.add(i);
+            if (m.id?.endsWith("_assistant") && chats[i-1]?.id === m.id.slice(0,-10) + "_user" && !chats[i-1].isRetracted) d.completeReplies?.add(i);
         }
     }
     if (pending.size) { d.end = undefined; return skip("工具链未闭合") }
@@ -316,6 +328,12 @@ export function chooseStart(d: Draft, pool: Item[], history: ChatMessage[], base
     }
     return start;
 }
+export function renderingKey(m: LlmRequestMessage) {
+    return fingerprint([m.marker, m.role, m.content]);
+}
+export function rememberRendering(d: Draft, list: LlmRequestMessage[]) {
+    try { d.rendered = list.map(renderingKey); } catch { /* optional */ }
+}
 function source(m?: LlmRequestMessage) {
     if (m?.role === "tool") return "工具结果";
     if (m?.role === "assistant" && m.toolCalls?.length) return "工具参数或签名";
@@ -348,7 +366,7 @@ export function applyWindow(d: Draft, body: Record<string, unknown>, messages: L
             cycleStartedAt: d.old?.cycleStartedAt,
         };
         if (d.mode === "线下" && d.enabled && !d.implicit) {
-            d.diagnostic.coverage = locateEvents(d, wire, open, used ? d.ids!.indexOf(d.end!) : -1);
+            try { d.diagnostic.coverage = locateEvents(d, wire, open, used ? d.ids!.indexOf(d.end!) : -1); } catch { /* optional evidence */ }
         }
         if (d.observe) {
             const size = used ? d.size : d.baseSize;
@@ -465,7 +483,21 @@ export function observeWrite(round: string, write?: number, readTokens?: number)
 }
 
 // Positions are one-based in the final request. Never infer event provenance from text.
+type Segment = {
+    side: "before" | "after" | "unknown"; form: "opening" | "single" | "mixed";
+    direct: number; total: number; categories: string[]; reason?: string;
+    message?: number; block?: number; chars?: number; tokens?: number;
+};
+type Fixed = {
+    segment: number; end: number; source: string; input: string; pair?: string; reply?: number;
+    adjacent: boolean; increment?: number; blocked?: string;
+};
+function pairKey(turn: string) {
+    return fingerprint(["_user", "_assistant"].map(suffix => fingerprint(["msg", turn + suffix])));
+}
+
 type EventCoverage = {
+    segments?: Segment[]; fixed?: Fixed; savedPair?: string; verified?: boolean; size?: number; guard?: boolean;
     budget: number; limit: number; remaining?: number;
     a?: number; aBlock?: number; b?: number; before: number; after: number; ambiguous: number;
     start?: number; end?: number; chars?: number; candidate?: number; candidateKey?: string; tokens?: number;
@@ -486,60 +518,164 @@ function locateEvents(d: Draft, wire: Wire[], open: number, end: number): EventC
         const block = parts.findIndex(p => p?.cache_control);
         if (block >= 0) { result.a = i + 1; result.aBlock = block + 1 }
     }
+    result.size = d.size;
+    result.guard = !!(d.old?.writes || d.proposed?.writes || d.blocked);
+    const segments: Segment[] = result.segments = [];
     if (end < 0 || !d.sent || !d.events) {
         result.remaining = undefined;
-        result.state = "skip";
-        result.skip = "boundary";
-        return result;
+        for (const group of d.events?.values() ?? []) {
+            result.ambiguous += group.direct;
+            segments.push({ side: "unknown", form: "mixed", reason: "window", direct: group.direct,
+                total: group.count, categories: [...new Set(group.categories)] });
+        }
+        return { ...result, state: "skip", skip: "boundary" };
     }
     const sent = d.sent;
     const history = (i: number) => "History [" + i + "]";
     const b = sent.findIndex((m,i) => i > open && m.marker?.split(" + ").at(-1) === history(end));
     result.b = b + 1;
-    if (!d.events.size) return { ...result, state: "skip", skip: result.retry ? "retry" : "missing" };
     const positions = new Map<string, number>();
-    for (let i = open + 1; i < sent.length; i++) {
-        const tag = sent[i].marker;
-        if (tag?.startsWith("History [")) positions.set(tag, positions.has(tag) ? -1 : i);
-    }
+    sent.forEach((m,i) => m.marker?.split(" + ").forEach(tag => {
+        if (tag.startsWith("History [") || tag === "shortTermMemory-open" || tag === "shortTermMemory-close")
+            positions.set(tag, positions.has(tag) ? -1 : i);
+    }));
+    const close = positions.get("shortTermMemory-close") ?? -1;
+    const textAt = (i: number) => {
+        const m = wire[i];
+        return !m?.tool_calls && typeof m?.content === "string" && m.content.trim() ? m.content : undefined;
+    };
+    const legacy = () => {
+        result.start = result.end = result.chars = result.candidate = result.tokens = undefined;
+        result.candidateKey = undefined;
+    };
     for (const [index, group] of d.events) {
-        if (!group.direct) continue;
-        const pos = (positions.get(history(index - 1)) ?? -1) + 1;
-        const event = wire[pos];
-        const tags = sent[pos]?.marker?.split(" + ");
-        if (!pos || event?.role !== "system" || typeof event.content !== "string" ||
-            group.expected !== fingerprint(event.content) || !tags?.every(t => /^ShortTerm Event \[[\w-]+\]$/.test(t)) ||
-            sent[pos+1]?.marker !== history(index) || (pos > b) !== (index > end)) {
+        const leading = index === 0;
+        const pos = leading ? open : (positions.get(history(index - 1)) ?? -1) + 1;
+        const event = wire[pos], m = sent[pos];
+        const segment: Segment = { direct: group.direct, total: group.count, side: "unknown",
+            categories: [...new Set(group.categories)], form: leading ? "opening" : new Set(group.categories).size > 1 ? "mixed" : "single" };
+        segments.push(segment);
+        let text = textAt(pos), block = 1;
+        const tags = m?.marker?.split(" + ") ?? [];
+        const sources = [...new Set(group.tags.map(t => "ShortTerm Event [" + t + "]"))];
+        const openAt = tags.indexOf("shortTermMemory-open");
+        const matching = JSON.stringify(leading ? tags.slice(openAt+1) : tags) === JSON.stringify(sources);
+        if (leading) {
+            const parts = event?.content;
+            const a = m && "opusEnd" in m ? m.opusEnd : undefined;
+            const right = a && Array.isArray(parts) && parts.length === 2 && parts[0]?.text === a &&
+                parts[0]?.cache_control && parts[1]?.type === "text" ? parts[1].text : !a ? text : undefined;
+            block = a ? 2 : 1;
+            const delimiter = "<shortTermMemory>\n\n";
+            const split = typeof right === "string" ? right.split(delimiter) : [];
+            text = openAt >= 0 && split.length === 2 && (a ?? "") + right === m.content &&
+                right.split("<shortTermMemory>").length === 2 ? split[1] : undefined;
+        }
+        if ((leading && positions.get("shortTermMemory-open") !== open) || close <= pos || (!leading && pos <= open) ||
+            positions.get(history(index)) !== pos+1 || sent[pos+1]?.marker !== history(index) ||
+            event?.role !== "system" || !matching || (pos > b) !== (index > end)) segment.reason = "mapping";
+        else if (!text || group.expected !== fingerprint(text)) segment.reason = leading ? "opening" : "content";
+        if (segment.reason) {
             result.ambiguous += group.direct;
+            if (result.fixed && (pos <= (result.fixed.reply ?? result.fixed.end) || close < 0 ||
+                positions.get(history(index)) !== pos+1)) result.fixed.blocked = "mapping";
             continue;
         }
+        segment.side = pos < b ? "before" : "after";
+        segment.message = pos+1;
+        segment.block = block;
+        segment.chars = text!.length;
+        segment.tokens = estimateTokens(text!);
         if (pos < b) { result.before += group.direct; continue }
         result.after += group.direct;
-        if (result.after > group.direct) {
-            result.skip = "boundary";
-            result.start = result.end = result.chars = result.candidate = result.tokens = undefined;
-            result.candidateKey = undefined;
-            continue;
-        }
-        result.start = result.end = pos + 1;
-        result.chars = event.content.length;
-        result.tokens = estimateTokens(event.content);
+        if (!group.direct) continue;
+        if (result.after > group.direct) { legacy(); result.skip = "boundary"; continue }
+        result.start = result.end = pos+1;
+        result.chars = segment.chars;
+        result.tokens = segment.tokens;
+        const gap = sent.slice(b+1,pos);
         if (group.direct !== group.count) result.skip = "mixed";
-        const gap = sent.slice(b + 1, pos);
-        if (!d.pendingInput || index !== end + 1 + gap.length || gap.length % 2 ||
-            gap.some((m,i) => m.marker !== history(end + i + 1) ||
-                m.role !== (i % 2 ? "assistant" : "user") || typeof m.content !== "string") ||
-            wire[pos+1]?.role !== "user") result.skip = "boundary";
-        const reply = wire[pos+2];
-        if (d.completeReplies?.has(index+1) && sent[pos+2]?.marker === history(index+1) && reply?.role === "assistant" &&
-            !reply.tool_calls && typeof reply.content === "string" && reply.content.trim()) {
-            result.candidate = pos + 3;
+        else if (!d.pendingInput || index !== end+1+gap.length || gap.length % 2 ||
+            gap.some((g,i) => g.marker !== history(end+i+1) || g.role !== (i%2 ? "assistant" : "user") ||
+                !textAt(b+i+1) || (i%2 && !d.completeReplies?.has(end+i+1))) ||
+            wire[pos+1]?.role !== "user" || !textAt(pos+1)) result.skip = "boundary";
+        if (d.completeReplies?.has(index+1) && sent[pos+2]?.marker === history(index+1) &&
+            positions.get(history(index+1)) === pos+2 && wire[pos+2]?.role === "assistant" && textAt(pos+2)) {
+            result.candidate = pos+3;
             result.candidateKey = d.ids?.[index+1];
         }
+        if (!result.skip && !segments.some(s => s.reason) && d.ids && d.inputKeys) {
+            const reply = result.candidate;
+            result.fixed = {
+                segment: segments.length, end: pos+1, reply,
+                source: fingerprint([d.ids.slice(0,index), [...d.events.values()].slice(0,segments.length).map(g => g.sources)]),
+                input: d.inputKeys[index], pair: reply ? fingerprint(d.ids.slice(index,index+2)) : undefined,
+                // Only one new saved pair is eligible. Later system events may precede
+                // the next pending input without moving the saved reply.
+                adjacent: sent[close-1]?.marker === history(d.ids.length-1) && (reply
+                    ? index+2 === d.ids.length-1 && close >= pos+4 &&
+                        sent.slice(reply,close-1).every(m => m.role === "system" && m.marker?.startsWith("ShortTerm Event ["))
+                    : close === pos+2 && index === d.ids.length-1),
+                increment: reply ? wire.slice(b+1,reply).reduce((sum,v) => sum + estimateTokens(v.content as string),0) : undefined,
+            };
+        }
+    }
+    if (result.fixed && !d.rendered) result.fixed.blocked = "mapping";
+    if (result.fixed && d.rendered) {
+        const f = result.fixed;
+        if (sent.slice(0,f.reply ?? f.end+1).some((m,i) =>
+            d.rendered![i] !== renderingKey(m))) f.blocked = "plugin";
     }
     if (result.retry) result.skip = "retry";
     else if (result.ambiguous) result.skip = "boundary";
     else if (!result.after) result.skip = "missing";
     if (result.skip) result.state = "skip";
     return result;
+}
+
+// Temporary evidence only. Ignore changes beyond the checked prefix.
+const seals = new WeakMap<EventCoverage, { route: string; messages: string[]; key: string; round?: string }>();
+function evidence(url: string, body: Record<string, unknown>) {
+    const { messages, ...params } = body;
+    return { route: fingerprint([url, params]), messages: Array.isArray(messages) ? messages.map(fingerprint) : [] };
+}
+export function sealCoverage(c: EventCoverage, url: string, body: Record<string, unknown>, d: Draft) {
+    try { seals.set(c, { ...evidence(url, body), key: d.key, round: d.old?.round }); } catch { /* no evidence */ }
+}
+export function verifyCoverage(c: EventCoverage, url: string, body: Record<string, unknown>) {
+    const expected = seals.get(c), actual = evidence(url,body);
+    if (expected && !c.saved) {
+        const anchor = read(expected.key);
+        if (anchor?.round !== expected.round || anchor?.writes || failures(expected.key) >= 2) c.guard = true;
+    }
+    const wire = body.messages as Wire[];
+    const changed = expected?.messages.findIndex((m,i) => m !== actual.messages[i]) ?? 0;
+    const marks: unknown[] = [];
+    JSON.stringify(body,(key,value) => { if (key === "cache_control") marks.push(value); return value });
+    const mark = (n = 0,i = 1) => {
+        const parts = wire?.[n-1]?.content;
+        return Array.isArray(parts) && parts[i-1]?.cache_control;
+    };
+    const valid = expected?.route === actual.route && url === "https://openrouter.ai/api/v1/chat/completions" &&
+        body.model === "anthropic/claude-opus-5.5" && marks.length === 2 &&
+        marks[0] === mark(c.a,c.aBlock) && marks[1] === mark(c.b) &&
+        marks.every(m => !!m && typeof m === "object" && "type" in m && m.type === "ephemeral" && "ttl" in m && m.ttl === "1h");
+    const f = c.fixed;
+    c.verified = valid && (changed < 0 || changed >= (f?.reply ?? (f ? f.end+1 : c.b ?? 0)));
+    for (const s of c.segments ?? []) {
+        if (!s.message || s.side === "unknown" || expected?.messages[s.message-1] === actual.messages[s.message-1]) continue;
+        c[s.side] -= s.direct;
+        c.ambiguous += s.direct;
+        s.side = "unknown";
+        s.reason = "wire";
+        const content = s.form === "opening" ? undefined : wire?.[s.message-1]?.content;
+        s.chars = typeof content === "string" ? content.length : undefined;
+        s.tokens = typeof content === "string" ? estimateTokens(content) : undefined;
+    }
+    if (!c.verified || c.ambiguous) {
+        c.state = "skip";
+        c.skip = "boundary";
+        c.start = c.end = c.chars = c.candidate = c.tokens = undefined;
+        c.candidateKey = undefined;
+    }
 }

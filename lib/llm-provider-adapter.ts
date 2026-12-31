@@ -485,7 +485,7 @@ function geminiContentFromParts(content: string | LLMContentPart[]): unknown[] {
     });
 }
 
-import {applyWindow} from "./history-window";
+import {applyWindow, sealCoverage} from "./history-window";
 function configureOpus(config: ApiConfig, body: Record<string, unknown>, messages: LlmRequestMessage[]): string {
     const wire = body.messages as { role: string; content: unknown }[];
     if (wire.at(-1)?.role === "assistant") throw new Error("Opus 5.5 不支持助手预填，请关闭末尾的 assistant 预填条目");
@@ -583,13 +583,15 @@ function buildOpenAICompatibleRequest(
         draft.alternative = prepare(draft.alternative);
         draft.original = prepare(draft.original);
     }
+    const url = buildChatCompletionsUrl(baseUrl);
     const opusStatus = draft ? applyWindow(draft, body, messages, status, encode) : status;
+    if (draft?.diagnostic?.coverage) sealCoverage(draft.diagnostic.coverage, url, body, draft);
     return {
         ...(opus ? { opusRound: config.opusRound, opusStatus, opusContinuation: continuation, opusCachePolicy: {
             fixed: status === "固定前缀 1h" ? "1h" : status === "固定前缀 5m" ? "5m" : status === "固定缓存关闭" ? "off" : "unavailable",
             history: draft?.diagnostic,
         } } : {}),
-        url: buildChatCompletionsUrl(baseUrl),
+        url,
         headers: buildRequestHeaders(config, baseUrl),
         body,
         providerKind: "openai-compatible",

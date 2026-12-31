@@ -40,7 +40,7 @@ export function fetchLlmPayload(
     }
     const ticket: OpusTicket | undefined = payload.opusRound && payload.opusStatus
         ? { round: payload.opusRound, status: payload.opusStatus, continuation: payload.opusContinuation,
-            time: Date.now(), id: step?.id ?? crypto.randomUUID(), session: options.diagnosticSessionId,
+            time: Date.now(), id: step?.id ?? diagnosticId ?? crypto.randomUUID(), session: options.diagnosticSessionId,
             source: step?.requestSource, policy: payload.opusCachePolicy, trigger: context.trigger,
             requestNumber: context.requestNumber, toolStepIds: context.toolStepIds,
             modelName: typeof payload.body.model === "string" ? payload.body.model : undefined }

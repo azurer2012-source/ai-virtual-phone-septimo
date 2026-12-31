@@ -43,8 +43,9 @@ function run(scope,n,o={}){
     const offline=o.mode!=="线上"
     const d=beginWindow(job,[scope,o.actor??"c",offline],o.version??1,o.mode??"线下",budget,o.growth??6000,!o.disabled,true,round)
     const history=buildOfflinePromptHistory(session,o.turns??turns.slice(0,n),"question-"+n)
+    o.history?.(history)
     const prepare=draft=>prepareShortTermContext("c","chat",{draft,history,userName:"Reader",offlineMode:offline,
-        includeDirectChatEntries:offline,excludeOfflineSessionId:session.id,includeNativeToolHistory:true,timeAware:true,
+        privateMomentBatches:o.batches,includeDirectChatEntries:offline,excludeOfflineSessionId:session.id,includeNativeToolHistory:true,timeAware:true,
         alternative:x=>draft.alternative=render(x)})
     const preset={opusOnlineEnd:"a",opusOfflineEnd:"a",prompts:["a","shortTermMemory","memoryLongTerm"].map(identifier=>({
         identifier,name:identifier,enabled:true,role:"system",marker:identifier!=="a",content:identifier==="a"?(o.fixed??"fixed"):""
@@ -56,8 +57,11 @@ function run(scope,n,o={}){
     if(d.alternative) d.original=structuredClone(messages)
     const config={provider:"OpenRouter",defaultModel:"anthropic/claude-opus-5.5",opusRound:round,
         opusRoute:true,apiKey:"private-key",enableNativeTools:true,historyDraft:()=>d,...o.config}
+    require("../lib/history-window.ts").rememberRendering(d,d.alternative??messages)
+    if(o.ob) require("../lib/chat-engine.ts").prependOfflineObNotice(messages,config)
     o.plugin?.(messages,d)
-    const req=buildProviderRequest(config,preset,messages,{tools:o.tools??tools})
+    const req=buildProviderRequest(config,preset,messages,{tools:o.tools??tools,stream:o.stream})
+    o.afterBuild?.(req)
     const encoded=JSON.stringify(req.body)
     const count=(encoded.match(/"cache_control":/g)||[]).length
     const c=d.diagnostic?.coverage
@@ -80,6 +84,9 @@ const {estimateTokens}=require("../lib/token-counter.ts")
 const capture={capture:true,write:0}
 const exported=(groups=ledger.getOpusLedger(),scope="visible")=>exportOpusDiagnostics(groups,scope)
 const latest=()=>exported().rounds[0].requests[0].history.coverage
+const base99=Array.from({length:99},(_,i)=>({...timeline[i%80],id:"msg"+i,content:"evt"+i+" "+"文".repeat(95),createdAt:iso((i<34?i-36:i-33)*1000)}))
+if(require.main!==module) module.exports={run,base99,turns,timeline,iso,read,ledger,exported,latest,capture,tools,buildProviderRequest,resumeHistory}
+else {
 const sizes=[8746,9462,10029,10514]
 for(let n=1;n<=4;n++){
     const probe=run("base",n,{save:false})
@@ -205,3 +212,5 @@ assert.equal(read(cold.d).writes,0)
 assert.equal(cold.d.diagnostic.cycleId,warm.d.diagnostic.cycleId)
 assert.equal(cold.d.size,10029)
 console.log("PASS late usage, save order, duplicate, tool, stale job, pause, resume and one-hour reset")
+
+}

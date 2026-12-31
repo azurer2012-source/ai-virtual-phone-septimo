@@ -1,4 +1,4 @@
-import { observeWrite } from "./history-window";
+import { observeWrite, verifyCoverage } from "./history-window";
 import type { LlmRequestPayload } from "./llm-provider-adapter";
 import type { DiagnosticRequestSource, ProactiveDiagnostic } from "./chat-diagnostic-trace";
 import { createDiagnosticRoundBuffer, nextDiagnosticOrder, type DiagnosticRoundHandle } from "./diagnostic-round-buffer";
@@ -22,6 +22,7 @@ export type CacheDifference = {
 };
 
 export type CacheSnapshot = {
+    previousCycleRequest?: string;
     opusRound?: string;
     history?: import("./history-window").HistoryWindowDiagnostic;
     id: string; previousRequestId?: string; time: string; session: string; endpoint: string;
@@ -190,12 +191,23 @@ export function captureCacheRequest(payload: LlmRequestPayload, session?: string
     const bodyText = context?.bodyText ?? JSON.stringify(payload.body);
     const bodyReleased = bodyText.length > PREFIX_BODY_BUDGET;
     const body = bodyReleased ? undefined : JSON.parse(bodyText) as Record<string, unknown>;
+    const coverage = payload.opusCachePolicy?.history?.coverage;
+    if (coverage && body) verifyCoverage(coverage, payload.url, body);
     const current: CacheSnapshot = { opusRound: payload.opusRound, history: payload.opusCachePolicy?.history,
         id: requestId ?? crypto.randomUUID(), time: new Date().toISOString(), session, endpoint, body,
         diagnosticRoundId: context?.trace?.id, requestNumber: context?.requestNumber, toolStepIds: context?.toolStepIds,
         trigger: context?.trigger, sentOrder: nextDiagnosticOrder(), model: typeof payload.body.model === "string" ? payload.body.model : undefined,
         bodyChars: bodyText.length, bodyReleased, providerKind: payload.providerKind, source,
         markers: bodyReleased ? [] : payload.messagesForLog.map(message => message.marker), summary: "" };
+    // The mutable UI comparison can point to an arbitrary sample. Keep a separate
+    // link to the actual preceding main, including failed and unsaved attempts.
+    const cycle = current.history?.cycleId;
+    if (cycle && coverage) {
+        current.previousCycleRequest = prefixBuffer.items()
+            .filter(p => p.history?.cycleId === cycle && p.session === session &&
+                p.source?.kind !== "tool_result" && p.source?.kind !== "follow_up")
+            .sort((a,b) => b.sentOrder-a.sentOrder)[0]?.id;
+    }
     if (!prefixBuffer.add(current, context?.trace)) return;
     defaultComparison(current);
     releasePrefixBodies();

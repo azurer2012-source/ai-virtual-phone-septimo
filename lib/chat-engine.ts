@@ -353,7 +353,7 @@ export type DebugPromptRequestOptions = {
 
 import { proactiveApi } from "./proactive-api";
 import { privateMomentSnapshot } from "./moments-storage";
-import { beginWindow, type WindowJob } from "./history-window";
+import { beginWindow, rememberRendering, renderingKey, type WindowJob } from "./history-window";
 import { beginArgonWindow, describeArgonWindow, isVertexArgon } from "./argon-window";
 type ChatPromptBuildOptions = {
     ordinaryPrivate?: boolean;
@@ -2118,6 +2118,10 @@ export async function buildChatPromptMessages(
             draft.reason = "扩展历史组装失败";
         }
     }
+    if (draft?.events) {
+        try { rememberRendering(draft, draft.alternative ?? toLlmRequestMessages(llmMessages)); }
+        catch { /* Missing evidence must not prevent chat. */ }
+    }
     if (promptProfile?.output === "plain_text") {
         llmMessages.push({
             role: "system",
@@ -2188,6 +2192,17 @@ export type OfflineChatCompletionResult = ParsedOfflineResponse & {
     reasoning?: string;
 };
 
+// Only this built-in addition may extend the pre-plugin rendering evidence.
+export function prependOfflineObNotice(messages: LlmRequestMessage[], config: Pick<ApiConfig, "historyDraft">) {
+    const notice: LlmRequestMessage = {
+        role: "system",
+        content: "线下回复正文沿用本会话的叙事视角、称呼和输出格式。Ombre Brain 的记忆条目和工具结果仅供参考其中的事实与情景。存档规则只适用于写入记忆的内容，第三人称摘要规则只适用于摘要。正文和角色对白保持当前场景的原有视角与口吻，避免把正在发生的互动改写成第三人称回顾。",
+    };
+    messages.unshift(notice);
+    try { config.historyDraft?.()?.rendered?.unshift(renderingKey(notice)); }
+    catch { /* Missing diagnostics must not affect the request. */ }
+}
+
 export async function generateOfflineChatCompletion(
     session: ChatSession,
     history: ChatMessage[],
@@ -2224,12 +2239,7 @@ export async function generateOfflineChatCompletion(
     const obServers = obTools.length > 0 ? loadMcpServers() : [];
     const streaming = isSessionStreamingEnabled(session, false) && Boolean(options?.onStreamDelta);
     const requestMessages = toLlmRequestMessages(llmMessages);
-    if (obTools.length > 0) {
-        requestMessages.unshift({
-            role: "system",
-            content: "线下回复正文沿用本会话的叙事视角、称呼和输出格式。Ombre Brain 的记忆条目和工具结果仅供参考其中的事实与情景。存档规则只适用于写入记忆的内容，第三人称摘要规则只适用于摘要。正文和角色对白保持当前场景的原有视角与口吻，避免把正在发生的互动改写成第三人称回顾。",
-        });
-    }
+    if (obTools.length > 0) prependOfflineObNotice(requestMessages, config);
     const toolBuildOptions = meta;
     let expandedSources: string[] = [];
     let rawOutput: string | undefined;
