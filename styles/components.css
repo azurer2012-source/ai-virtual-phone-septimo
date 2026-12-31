@@ -5817,6 +5817,11 @@
   cursor: pointer;
 }
 .mem-review-entry { align-self: flex-end; flex-shrink: 0; padding: 6px 10px; color: var(--c-icon); font-size: 12px; }
+.mem-review-secondary { font-size: calc(12.6px * var(--app-text-scale, 1)); }
+.mem-review-secondary input { font: inherit; }
+.mem-review-original { max-height: 9em; overflow-y: auto; }
+@media (max-height: 740px) { .mem-review-original { max-height: 6em; } }
+.mem-review textarea.mem-review-draft { max-height: 35dvh; }
 .mem-review textarea { display: block; margin-top: 8px; }
 .mem-review-result { margin: 12px 0 22px; padding-bottom: 16px; border-bottom: 1px solid var(--c-panel-border); }
 .mem-review-result p + p { margin-top: 4px; }

@@ -140,10 +140,10 @@ export function MemoryReview({id,name,single,close,changed,core}:{
         if(active())setList(next);
     });
     return createPortal(<div className="modal-overlay modal-overlay-bottom" data-ui="modal">
-      <div className="modal-sheet mem-review" role="dialog" aria-label="长期记忆核对" data-ui="modal-sheet">
+      <div className="modal-sheet mem-review" role="dialog" aria-label={confirm?"确认撤销":rows.length===1?"重新整理":rows.length?"对照记忆":"核对重复"} data-ui="modal-sheet">
         <div className="modal-header" data-ui="modal-header">
           <button className="modal-header-btn modal-header-btn-muted" onClick={back}>{rows.length||confirm?"返回":"关闭"}</button>
-          <h3 className="modal-title" style={{fontSize:"inherit"}}>{confirm?"确认撤销":rows.length===1?"重新整理":rows.length?"对照记忆":"核对重复"}</h3>
+          {(confirm||rows.length>1)&&<h3 className="modal-title" style={{fontSize:"inherit"}}>{confirm?"确认撤销":"对照记忆"}</h3>}
         </div>
         <div className="modal-body" data-ui="modal-body" ref={body}>
           {!confirm&&<p className="menu-desc">{name} · 仅整理本机，旧备份可能恢复旧版本。</p>}
@@ -159,13 +159,13 @@ export function MemoryReview({id,name,single,close,changed,core}:{
           </>:!rows.length?<div>
             <div className="flex flex-wrap gap-2">{["候选","全部手选","已忽略"].map(m=><button className="ui-chip" data-selected={mode===m?"":undefined} key={m} onClick={()=>setMode(m)}>{m}</button>)}</div>
             <input className="ui-input" placeholder="搜索正文" value={query} onChange={e=>setQuery(e.target.value)}/>
-            <label>创建日 <input aria-label="创建日" type="date" value={when} onChange={e=>setWhen(e.target.value)}/></label>
+            <label className="mem-review-secondary">创建日 <input aria-label="创建日" type="date" value={when} onChange={e=>setWhen(e.target.value)}/></label>
             {mode==="全部手选"?<>
               <button className="ui-btn ui-btn-primary sticky top-0" disabled={selected.length<2} onClick={()=>run("读取材料…",a=>open(selected,a))}>对照已选 {selected.length} 条</button>
-              {!list.rows.some(matches)&&<p>没有符合条件的长期记忆</p>}
+              {!list.rows.some(matches)&&<p className="mem-review-secondary">没有符合条件的长期记忆</p>}
               {list.rows.filter(matches).map(r=><label className="mem-review-text" key={r.id}><input type="checkbox" checked={selected.includes(r)} onChange={()=>setSelected(toggle(selected,r))}/> {label(r)}<p>{r.content}</p></label>)}
             </>:<>
-              {!pairs.length&&<p>{mode==="候选"?"没有符合条件的候选，可从全部手选。":"暂无符合条件的忽略记录。"}</p>}
+              {!pairs.length&&<p className="mem-review-secondary">{mode==="候选"?"没有符合条件的候选，可从全部手选。":"暂无符合条件的忽略记录。"}</p>}
               {lastPage>0&&<div><button className="ui-chip" disabled={!currentPage} onClick={()=>setPage(currentPage-1)}>上一页</button> {currentPage+1} / {lastPage+1} · 共 {pairs.length} 对 <button className="ui-chip" disabled={currentPage===lastPage} onClick={()=>setPage(currentPage+1)}>下一页</button></div>}
               {pairs.slice(currentPage*20,currentPage*20+20).map(p=><section key={p.key}><strong>{p.reason}</strong>
                 {p.rows.map((r,i)=><div key={r.id} className="mem-review-text"><small>{tag(i)} · {label(r)}{typeof r.metadata?.timeSpan==="string"?" · 原材料 "+r.metadata.timeSpan:""}</small><p>{r.content}</p></div>)}
@@ -187,7 +187,7 @@ export function MemoryReview({id,name,single,close,changed,core}:{
                 setGeneration(saved?.result);
                 setKeep(r.id);
               }}/> {tag(i)} · {label(r)}</label>}
-              <p style={{fontFamily:"inherit",fontSize:"calc(12.6px * var(--app-text-scale, 1))",lineHeight:1.5}}>{r.content}</p>
+              <p className={rows.length===1?"mem-review-original":undefined} style={{fontFamily:"inherit",fontSize:"calc(12.6px * var(--app-text-scale, 1))",lineHeight:1.5}}>{r.content}</p>
               {(rows.length !== 2 || view?.unknown) && (view && keys[i].length
                   ? detail(rows.length===1?"原始材料":tag(i)+"材料",keys[i])
                   : <small>{keys[i].length?"正在核对":"来源未知"}</small>)}
@@ -200,7 +200,7 @@ export function MemoryReview({id,name,single,close,changed,core}:{
               {view.partial&&<p>可用 {view.entries.length} 条 · 缺失 {view.missing.length} · 已关闭 {view.blocked.length} · 冲突 {view.conflict.length} · 更新 {view.changed.length}{view.unknown?" · 部分来源未知":""}</p>}
               {primary&&<>
                 <label>{rows.length>1?tag(rows.indexOf(primary))+" · ":""}整理稿 · {draft.length}/{reviewLimit}
-                  <textarea className="ui-textarea" rows={6} value={draft} onChange={e=>setDraft(e.target.value)}/></label>
+                  <textarea className={rows.length===1?"ui-textarea mem-review-draft":"ui-textarea"} rows={rows.length===1?12:6} value={draft} onChange={e=>setDraft(e.target.value)}/></label>
                 {draft.length>reviewLimit&&<p>超出长度，请修改后保存。</p>}
                 {view.entries.length===0?<p>没有可用材料，无法重新生成。</p>:<>
                   {view.partial&&<label><input type="checkbox" checked={partial} onChange={e=>setPartial(e.target.checked)}/> 已核对差异，只用可用材料</label>}
