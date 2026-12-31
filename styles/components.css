@@ -5803,3 +5803,42 @@
 }
 .chat-runtime-details-arrow svg { transition: transform 150ms ease; }
 .chat-info-menu .chat-runtime-time-settings { padding-left: 72px; }
+
+.mem-entry-menu button { white-space: nowrap; }
+.mem-picker-action .ui-chip-lg { white-space: nowrap; }
+.mem-review-link {
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.mem-review-entry { align-self: flex-end; flex-shrink: 0; padding: 6px 10px; color: var(--c-icon); font-size: 12px; }
+.mem-review textarea { display: block; margin-top: 8px; }
+.mem-review-result { margin: 12px 0 22px; padding-bottom: 16px; border-bottom: 1px solid var(--c-panel-border); }
+.mem-review-result p + p { margin-top: 4px; }
+.modal-sheet.mem-review {
+  max-width: 760px;
+  max-height: 90%;
+  font-size: 14px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.mem-review .modal-body { min-height: 0; overflow-y: auto; padding-bottom: max(24px, env(safe-area-inset-bottom)); }
+.mem-review fieldset { min-width: 0; border: 0; padding: 0; margin: 0; }
+.mem-review :is(label, section, details, .ui-input, .ui-btn, .mem-review-text) { display: block; margin-block: 10px; }
+.mem-review :is(.ui-input, textarea) { width: 100%; min-width: 0; }
+.mem-review summary { cursor: pointer; }
+.mem-review .ui-chip { margin: 3px 3px 3px 0; min-height: 34px; display: inline-flex; }
+.mem-review .ui-chip:not([data-selected]) { color: var(--c-text-title); }
+.mem-review button:disabled { opacity: .5; cursor: default; }
+.mem-review .ui-btn { width: 100%; }
+.mem-review section { padding-block: 8px; border-bottom: 1px solid var(--c-panel-border); }
+.mem-review-text { white-space: pre-wrap; padding: 10px 12px; border: 1px solid var(--c-panel-border); border-radius: 14px; }
+.mem-review small { color: var(--c-text-secondary); }
+.mem-review-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,260px),1fr)); gap: 8px; }
+.mem-review-grid > div { min-width: 0; }
+.mem-review [role=alert], .mem-review [role=status]:not(.mem-review-result) { position: sticky; bottom: 0; background: var(--c-panel); padding: 8px; }

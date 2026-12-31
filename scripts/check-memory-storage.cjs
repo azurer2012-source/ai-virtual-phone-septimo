@@ -14,7 +14,8 @@ const root = path.resolve(__dirname, "..");
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "float-memory-storage-test-"));
 const page = path.join(scratch, "index.html");
 const modules = {};
-for (const name of ["memory-vector-repair", "memory-service", "memory-diagnostics", "memory-types", "memory-storage", "idb-open", "memory-summary-activity", "memory-summary-source", "memory-summarizer", "token-counter", "chat-offline-storage"]) modules["./"+name] = ts.transpileModule(fs.readFileSync(path.join(root,"lib",name+".ts"),"utf8"), {compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
+for (const name of ["core-memory-builder","memory-redraft", "memory-review", "memory-vector-repair", "memory-service", "memory-diagnostics", "memory-types", "memory-storage", "idb-open", "memory-summary-activity", "memory-summary-source", "memory-summarizer", "token-counter", "chat-offline-storage"]) modules["./"+name] = ts.transpileModule(fs.readFileSync(path.join(root,"lib",name+".ts"),"utf8"), {compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
+for (const name of ["idb","serializers"]) modules["./"+name] = ts.transpileModule(fs.readFileSync(path.join(root,"lib/data-management",name+".ts"),"utf8"), {compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
 const tools = fs.readFileSync(path.join(root, "lib/tool-executor.ts"), "utf8");
 modules.toolWrite = ts.transpileModule(
     tools.slice(tools.indexOf("function normalizeMemoryContent("), tools.indexOf("export async function approveMemoryWriteRequest("))
@@ -27,6 +28,7 @@ const cache=new Map();const loaded={'./kv-db':{kvGet:k=>cache.get(k)||null,kvSet
 function require(n){if(!loaded[n]){const exports={};new Function('exports','require',sources[n])(exports,require);loaded[n]=exports}return loaded[n]}
 const check=(v,m)=>{if(!v)throw Error(m)};const finish=m=>document.body.textContent=m;
 (async()=>{
+loaded['../kv-db']=loaded['./kv-db'];loaded['../sha256-stream']={};
 const mem=require('./memory-storage');
 loaded['./llm-prompt-assembler']={formatChatTimestamp:ts=>ts};
 loaded['./chat-storage']={hydrateChatStorage:async()=>{},loadChatSessions:()=>[]};
@@ -37,7 +39,7 @@ loaded['./short-term-assembler']={loadNativeTimeline:(id,options)=>options?.chat
 let modelCalls=0;loaded['./api-helpers']={simpleLLMCall:async()=>{modelCalls++;return {content:'synthetic summary'}}};
 loaded['./settings-storage']={resolveAuxiliaryApiConfig:()=>({id:'mock'})};loaded['./memory-embedding']={};loaded['./core-memory-builder']={maybeRunCoreMemoryPipeline:async()=>{}};
 cache.set('ai_phone_memory_config_v1',JSON.stringify({autoSummarizeEnabled:false,autoBuildCoreEnabled:false,vectorRecallEnabled:false}));
-if(sessionStorage.getItem('memory-reload')){const p=await mem.loadSummaryProgress('a');check(p.batchId==='batch1'&&p.coreCount===1,'lost checkpoint after refresh');check((await mem.loadMemoryEntries('a')).length===2,'lost old/new memories after refresh');finish('PASS');return;}
+if(sessionStorage.getItem('memory-reload')){const p=await mem.loadSummaryProgress('a');check(p.batchId==='batch1'&&p.coreCount===1,'lost checkpoint after refresh');check((await mem.loadMemoryEntries('a')).length===2,'lost old/new memories after refresh');finish('PASS '+sessionStorage.getItem('scan'));return;}
 // Seed old v3 schema and a core record before running the upgraded implementation.
 await new Promise((resolve,reject)=>{const r=indexedDB.open('ai_phone_memory_db_v1',3);r.onupgradeneeded=()=>r.result.createObjectStore('memories',{keyPath:'id'});r.onsuccess=()=>{const db=r.result,tx=db.transaction('memories','readwrite');tx.objectStore('memories').put({id:'old-core',characterId:'a',type:'core',createdAt:'2000',content:'old core'});tx.oncomplete=()=>{db.close();resolve()};tx.onerror=reject};r.onerror=reject});
 const old=await mem.loadMemoryEntries('a');check(old.length===1&&old[0].id==='old-core','upgrade changed old data');
@@ -99,6 +101,117 @@ const summary=require('./memory-summarizer');check((await summary.runSummarizati
 await new Promise((resolve,reject)=>{const r=frame.contentWindow.indexedDB.open('AiPhoneChatDB');r.onsuccess=()=>{const db=r.result,tx=db.transaction('messages','readwrite');tx.objectStore('messages').put({id:'late-earlier',sessionId:'fresh-session',role:'user',content:'arrived from second context',createdAt:'2026-12-18T00:30:00.000Z'});tx.oncomplete=()=>{db.close();resolve()};tx.onerror=reject};r.onerror=reject});
 const plan=await summary.previewOldestSummary('fresh-char','A');check(plan.count===1,'late earlier message was skipped by timestamp');check((await summary.runSummarizationPipeline('fresh-char','A',{oldestFirst:true,expectedOldestIds:plan.ids})).success,'late message not saved');check(modelCalls===2,'unexpected request count');check((await mem.loadMemoryEntriesByType('fresh-char','long_term')).length===2,'cross-context summary duplicate/missing');
 check(loaded['./short-term-assembler'].loadNativeTimeline('fresh-char').length===0,'fresh reads overwrote live cache');
+
+const rev=require('./memory-review');
+const make=(id,keys=[],content=id)=>({...entry,id,characterId:'review',content,metadata:{summaryMaterialIds:keys.map(k=>'chat:'+k)}});
+const trio=[make('ra',[1,2,3]),make('rb',[1,2,3,4,5,6]),make('rc',[4,5,6])];
+check((await rev.candidates('review',trio,[])).length===2,'transitive match');
+check(!(await rev.candidates('review',trio,[],true)).length,'partial badge');
+check((await rev.candidates('review',[...trio,make('rd',[3,1,2,2]),make('re',[],' ra '),entry],[])).length===5,'exact and body');
+const exact=[trio[0],make('exact',[1,2,3])];
+const ignored=(await rev.candidates('review',exact,[]))[0].key;
+check(!(await rev.candidates('review',exact,[ignored],true)).length,'ignore badge');
+exact[0]={...exact[0],content:'new'};
+check((await rev.candidates('review',exact,[ignored],true)).length===1,'changed pair remained ignored');
+const t=performance.now();await rev.candidates('review',Array.from({length:1000},(_,i)=>make('large'+i,[i,i+1,i+2,i+3])),[]);
+sessionStorage.setItem('scan',(performance.now()-t).toFixed(1));
+for(const row of trio)await mem.saveMemoryEntry(row);
+const initial=await mem.readReview('review');
+const refused=async p=>{let failed=false;try{await p}catch{failed=true}check(failed,'unsafe write')};
+await refused(mem.changeReview('review',initial,[],(_,store)=>{store.delete('ra');throw Error()}));
+check((await mem.loadMemoryEntries('review')).length===3,'rollback');
+await rev.revise('review',initial,trio,'rb','merged',undefined,()=>true);
+await refused(mem.deleteMemoryEntry(trio[1]));
+await refused(mem.deleteCharacterMemoriesByType('review','long_term',trio));
+check(!!(await mem.readReview('review')).undo,'lost undo after stale delete');
+const backup=await require('./idb').exportSource({dbName:'ai_phone_memory_db_v1',type:'indexeddb'});
+check(backup.stores.some(s=>s.name==='memories')&&backup.stores.some(s=>s.name==='summary_progress')&&!backup.stores.some(s=>s.name==='local_memory_review'),'undo leaked to backup');
+const merged=await mem.loadMemoryEntries('review');
+check(merged.length===1&&merged[0].id==='rb'&&rev.sources(merged[0]).length===6,'merge');
+const recalled=await require('./memory-service').retrieveMemoriesForPrompt('review','test',{longTermTokenBudget:10000,vectorRecallEnabled:false});
+check(recalled.length===1&&recalled[0].id==='rb','merged recall');
+const mockApi=loaded['./api-helpers'].simpleLLMCall;
+let coreRequest='';
+loaded['./api-helpers'].simpleLLMCall=async(_,msgs)=>{coreRequest=msgs[0].content;return {error:'stop before write'}};
+delete loaded['./core-memory-builder'];
+await require('./core-memory-builder').runCoreMemoryPipeline('review','A',{force:true});
+loaded['./api-helpers'].simpleLLMCall=mockApi;
+check(coreRequest.includes('- merged')&&!coreRequest.includes('- ra')&&!coreRequest.includes('- rc'),'merged core request');
+await refused(mem.saveMemoryEntry(trio[0],trio[0]));
+check(!await mem.checkMissingEmbedding(trio[0],[1]),'late vector');
+await rev.undoReview('review',await mem.readReview('review'));
+await refused(mem.deleteMemoryEntry(merged[0]));
+await refused(mem.deleteMemoryEntry(trio[1]));
+check((await mem.loadMemoryEntries('review')).length===3&&modelCalls===2,'undo');
+
+const draft=require('./memory-redraft'),cid='fresh-char';
+await new Promise((resolve,reject)=>{
+    const r=indexedDB.open('AiPhoneChatDB');
+    r.onsuccess=()=>{const db=r.result,tx=db.transaction('messages','readwrite');
+        tx.objectStore('messages').put({id:'next',sessionId:'fresh-session',role:'user',content:'still pending',createdAt:'2026-12-19T00:00:00.000Z'});
+        tx.oncomplete=()=>{db.close();resolve()};tx.onerror=reject};
+});
+const prior=JSON.stringify(await mem.loadSummaryProgress(cid));
+const early=(await mem.loadMemoryEntries(cid)).find(r=>rev.sources(r).length===4);
+const preview=await draft.previewReview(cid,[early]);
+check(preview.entries.length===4&&!preview.partial,'early materials');
+const timelineModule=loaded['./memory-summary-source'],originalTimeline=timelineModule.loadFreshSummaryTimeline;
+const assembler=loaded['./short-term-assembler'],originalFilter=assembler.filterTimelineByAllowedSources;
+const [one,two,three]=preview.entries;
+timelineModule.loadFreshSummaryTimeline=async()=>[three,two,one,{...one,content:'conflict'},three];
+assembler.filterTimelineByAllowedSources=items=>items.filter(e=>e.id!==two.id);
+const partial=await draft.previewReview(cid,[early]);
+check(partial.entries.length===1&&partial.entries[0].id===three.id&&partial.conflict.length===1&&partial.missing.length===1&&partial.blocked.length===1,'conflict, missing or blocked');
+await refused(draft.generateReview(cid,[early],partial,'A','',[],false,()=>true));
+timelineModule.loadFreshSummaryTimeline=originalTimeline;
+assembler.filterTimelineByAllowedSources=originalFilter;
+await refused(draft.generateReview(cid,[early],partial,'A','',[],true,()=>true));
+check(!draft.reviewPrompt(preview,'A','',[]).includes(early.content)&&draft.reviewPrompt(preview,'A','',[early]).includes(early.content),'reference opt-in');
+const generate=(text,active=()=>true)=>draft.generateReview(cid,[early],preview,'A',text,[],false,active);
+await refused(generate('超'.repeat(100000)));await refused(generate('',()=>false));
+check(modelCalls===2,'unexpected paid call');
+const realCall=loaded['./api-helpers'].simpleLLMCall;
+for(const bad of [{content:''},{content:'half',wasTruncated:true},{error:'offline'}]){
+    loaded['./api-helpers'].simpleLLMCall=async()=>bad;
+    await refused(generate('fault'));
+}
+loaded['./api-helpers'].simpleLLMCall=realCall;
+const configKey='ai_phone_memory_config_v1',savedConfig=cache.get(configKey);
+for(const mode of ['time','events']){
+ cache.set(configKey,JSON.stringify({summarizationMode:mode,timeSummarizationPrompt:'no data',summarizationPrompt:'no data'}));
+ const badView=await draft.previewReview(cid,[early]);
+ await refused(draft.generateReview(cid,[early],badView,'A','{{events}}',[early],true,()=>true));
+}
+cache.set(configKey,savedConfig);
+const special='literal '+String.fromCharCode(36)+'& {{char}}';
+check(draft.reviewPrompt({...preview,entries:[{...one,content:special}]},'A','',[]).includes(special),'replacement mangled');
+let sentText='';
+loaded['./api-helpers'].simpleLLMCall=async(a,m)=>{sentText=m[0].content;return realCall(a,m)};
+const output=await generate('correction');
+check(preview.entries.every(e=>sentText.includes(e.content))&&JSON.stringify(output.sent)===JSON.stringify(preview.entries.map(rev.keyOf)),'sent mismatch');
+check(modelCalls===3&&output.content==='synthetic summary'&&(await mem.loadMemoryEntries(cid)).length===2,'draft write');
+const saveDraft=async()=>rev.revise(cid,await mem.readReview(cid),[early],early.id,'corrected',output,()=>true);
+for(const changed of [[],[{...one,content:'replacement'},...preview.entries.slice(1)],[...preview.entries,{...one,content:'conflict'}]]){
+ timelineModule.loadFreshSummaryTimeline=async()=>changed;
+ await refused(saveDraft());
+}
+timelineModule.loadFreshSummaryTimeline=originalTimeline;
+assembler.filterTimelineByAllowedSources=()=>[];
+await refused(saveDraft());
+assembler.filterTimelineByAllowedSources=originalFilter;
+check(!(await mem.readReview(cid)).undo&&modelCalls===3,'stale draft side effect');
+await saveDraft();
+await refused(mem.deleteMemoryEntry(early));
+const revised=(await mem.loadMemoryEntries(cid)).find(r=>r.id===early.id);
+check(revised.content==='corrected'&&revised.createdAt===early.createdAt&&JSON.stringify(await mem.loadSummaryProgress(cid))===prior,'progress changed');
+check(JSON.stringify((await summary.previewOldestSummary(cid,'A')).ids)==='["chat:next"]','incremental drift');
+await refused(generate('stale'));
+await mem.deleteMemoryEntry(revised);
+check(!(await mem.readReview(cid)).undo,'current delete left undo');
+await refused(rev.undoReview(cid,await mem.readReview(cid)));
+check(modelCalls===3,'late request');
+check((await summary.runSummarizationPipeline(cid,'A',{oldestFirst:true,expectedOldestIds:['chat:next']})).success,'resume failed');
+check((await summary.previewOldestSummary(cid,'A')).count===0,'pending after resume');
 sessionStorage.setItem('memory-reload','1');location.reload();
 })().catch(e=>finish('FAIL '+e.message));
 `.replace("MODULES",JSON.stringify(modules));
@@ -147,7 +260,8 @@ async function checkBrowser() {
             if (/^(PASS|FAIL)/.test(status)) break;
             await pause();
         }
-        assert.equal(status, "PASS", status || "Browser check did not complete");
+        assert.match(status || "", /^PASS /);
+        console.log("PASS · review merge, undo, export, redraft, 1000-row candidate scan",status.slice(5),"ms");
         console.log("PASS · actual IndexedDB upgrade, atomic rollback, refresh, memory data preservation, locks and DB failure");
     } finally {
         ws.close();

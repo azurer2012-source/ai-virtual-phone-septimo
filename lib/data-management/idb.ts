@@ -28,6 +28,7 @@ type SourceStats = {
   details?: Array<{ id: string; label: string; records: number; bytes: number }>;
 };
 
+const LOCAL_REVIEW = "local_memory_review";
 const MEMORY_DB_NAME = "ai_phone_memory_db_v1";
 const MEMORY_STORE_NAME = "memories";
 const MEMORY_INDEX_SPECS: StoreIndexBackup[] = [
@@ -217,7 +218,7 @@ function formatImportError(error: unknown): string {
 }
 
 function getStoreNames(db: IDBDatabase, source: IndexedDbSource): string[] {
-  const all = Array.from(db.objectStoreNames);
+  const all = Array.from(db.objectStoreNames).filter(name => db.name !== MEMORY_DB_NAME || name !== LOCAL_REVIEW);
   return source.stores?.filter((store) => all.includes(store)) ?? all;
 }
 
@@ -598,6 +599,7 @@ export async function importSource(
   }
   try {
     for (const storePayload of payload.stores) {
+      if (payload.dbName === MEMORY_DB_NAME && storePayload.name === LOCAL_REVIEW) continue;
       if (!db.objectStoreNames.contains(storePayload.name)) {
         // 升级被其它连接挡住又等不到 → 该 store 建不出来。一次性上报清楚，
         // 而不是对每条记录抛一个 NotFoundError。
@@ -690,6 +692,7 @@ export async function clearSource(source: DataSource): Promise<ClearResult> {
   if (!db) return result;
   try {
     const storeNames = getStoreNames(db, source);
+    if (db.name === MEMORY_DB_NAME && storeNames.includes(MEMORY_STORE_NAME) && db.objectStoreNames.contains(LOCAL_REVIEW)) storeNames.unshift(LOCAL_REVIEW);
     for (const storeName of storeNames) {
       const transaction = db.transaction(storeName, "readwrite");
       const store = transaction.objectStore(storeName);

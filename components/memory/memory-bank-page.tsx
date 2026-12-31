@@ -3,9 +3,11 @@
 import { HistoryPauseNotice } from "@/components/chat/history-pause-notice";
 import { obReviews } from "@/lib/ob-write-guard";
 import { Component, useState, useEffect, useCallback, useRef, useLayoutEffect, type CSSProperties, type ReactNode } from "react";
-import { Trash2, Zap, Clock, Users, Archive, AlertCircle, Search, Brain, FileText, MoreHorizontal, Plus, Edit3, X, Check, ChevronRight, Filter, type LucideIcon } from "lucide-react";
+import { RefreshCw, Trash2, Zap, Clock, Users, Archive, AlertCircle, Search, Brain, FileText, MoreHorizontal, Plus, Edit3, X, Check, ChevronRight, Filter, type LucideIcon } from "lucide-react";
 import { ConfirmDialog } from "@/components/ui/modal";
 import { describeMemorySummary, type MemorySummaryStatus } from "./memory-summary-status";
+import { MemoryReview } from "./memory-review";
+import { reviewLimit } from "@/lib/memory-review";
 import { MemoryTimeline } from "./memory-timeline";
 import { Toggle } from "@/components/ui/form";
 import { loadCharacters } from "@/lib/character-storage";
@@ -21,7 +23,6 @@ import {
     deleteMemoryEntry,
     deleteCharacterMemoriesByType,
     getAllCharacterIdsWithMemories,
-    getMemoryCountByType,
     getLastSummarizedTimestamp,
     getEventCounter,
     getLastCoreSummarizedTimestamp,
@@ -52,7 +53,7 @@ const MEMORY_TOKEN_BUDGET_STEP: Record<MemoryBudgetKey, number> = {
     coreMemoryTokenBudget: 1000,
     longTermTokenBudget: 1000,
 };
-const MANUAL_MEMORY_CONTENT_LIMIT = 3000;
+const MANUAL_MEMORY_CONTENT_LIMIT = reviewLimit;
 // 详情页时间线最多解析渲染的条数：全量历史可能有几万条，
 // 一次性解析+渲染会把 iOS Safari 的单页内存顶爆（灰屏杀页）
 const MEMORY_TIMELINE_ENTRY_CAP = 2000;
@@ -365,6 +366,8 @@ type Props = {
 export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }: Props) {
     const [config, setConfig] = useState<MemoryConfig>(loadMemoryConfig);
     const [characters, setCharacters] = useState<CharacterMemoryInfo[]>([]);
+    const [review,setReview] = useState<{id:string;single?:string}>();
+    useEffect(()=>setReview(undefined),[view,selectedCharId]);
     const [activeTab, setActiveTab] = useState<MemoryTab>("short");
     const [coreEntries, setCoreEntries] = useState<MemoryEntry[]>([]);
     const [longTermEntries, setLongTermEntries] = useState<MemoryEntry[]>([]);
@@ -376,8 +379,8 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
     const [rebuildingCore, setRebuildingCore] = useState(false);
     const [editingPrompt, setEditingPrompt] = useState<string | null>(null);
     const [editingCorePrompt, setEditingCorePrompt] = useState<string | null>(null);
-    const [confirmDeleteEntryId, setConfirmDeleteEntryId] = useState<string | null>(null);
-    const [confirmClearAll, setConfirmClearAll] = useState(false);
+    const [confirmDeleteEntry, setConfirmDeleteEntry] = useState<MemoryEntry | null>(null);
+    const [confirmClearAll, setConfirmClearAll] = useState<MemoryEntry[] | null>(null);
     const [pickedCharId, setPickedCharId] = useState<string | null>(null);
     const [entryMenuId, setEntryMenuId] = useState<string | null>(null);
     const [memoryEditor, setMemoryEditor] = useState<MemoryEditorState | null>(null);
@@ -406,7 +409,7 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
         const allChars = loadCharacters();
 
         let charIdsWithMem: string[] = [];
-        try { charIdsWithMem = await getAllCharacterIdsWithMemories(); } catch { /* DB may fail */ }
+        try { charIdsWithMem = await getAllCharacterIdsWithMemories(); } catch { charIdsWithMem = allChars.map(c=>c.id); }
 
         const infos: CharacterMemoryInfo[] = [];
         const seen = new Set<string>();
@@ -419,11 +422,10 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
             let ltCount = 0;
             let coreCount = 0;
             try {
-                [ltCount, coreCount] = await Promise.all([
-                    getMemoryCountByType(id, "long_term"),
-                    getMemoryCountByType(id, "core"),
-                ]);
-            } catch { /* ignore */ }
+                const rows = await loadMemoryEntries(id,true);
+                ltCount = rows.filter(r=>r.type==="long_term").length;
+                coreCount = rows.filter(r=>r.type==="core").length;
+            } catch { /* Keep counts at zero on read failure. */ }
             infos.push({ character: char, longTermCount: ltCount, coreCount, shortTermCount: 0 });
         }
 
@@ -517,20 +519,17 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
         onSelectChar(char.id);
     };
 
-    const handleDeleteEntry = async (id: string) => {
-        await deleteMemoryEntry(id);
-        setCoreEntries(prev => prev.filter(e => e.id !== id));
-        setLongTermEntries(prev => prev.filter(e => e.id !== id));
-        setEntryMenuId(null);
-        loadCharacterList();
-    };
-
-    const handleClearEntries = async (type: "core" | "long_term") => {
-        if (!selectedCharId) return;
-        await deleteCharacterMemoriesByType(selectedCharId, type);
-        if (type === "core") setCoreEntries([]);
-        else setLongTermEntries([]);
-        loadCharacterList();
+    const handleDeleteEntry = async (snapshot: MemoryEntry[], clear = false) => {
+        const first = snapshot[0];
+        if (!first || first.characterId !== selectedCharId) return;
+        try {
+            if (clear) await deleteCharacterMemoriesByType(first.characterId, first.type, snapshot);
+            else await deleteMemoryEntry(first);
+        } catch {
+            showNotice("记忆已变化或删除失败，未删除，请重新核对");
+        }
+        void loadDetailData(first.characterId);
+        void loadCharacterList();
     };
 
     const showNotice = (msg: string) => {
@@ -733,7 +732,7 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
                     },
                 };
 
-            await saveMemoryEntry(entry);
+            await saveMemoryEntry(entry,source ?? undefined);
             if (type === "core") {
                 setCoreEntries(prev => source ? prev.map(item => item.id === entry.id ? entry : item) : [...prev, entry]);
             } else {
@@ -774,7 +773,7 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
                         </button>
                         <button
                             className="mem-entry-clear-btn"
-                            onClick={() => setConfirmClearAll(true)}
+                            onClick={() => setConfirmClearAll(entries)}
                         >
                             <Trash2 size={15} strokeWidth={1.8} />
                             <span>清除{label}</span>
@@ -822,6 +821,8 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
                                             onClick={(event) => {
                                                 event.stopPropagation();
                                                 setEntryMenuId(prev => prev === entry.id ? null : entry.id);
+                                                const wrap = event.currentTarget.parentElement;
+                                                requestAnimationFrame(()=>wrap?.querySelector(".mem-entry-menu")?.scrollIntoView({block:"nearest"}));
                                             }}
                                             title="更多"
                                         >
@@ -829,6 +830,7 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
                                         </button>
                                         {entryMenuId === entry.id && (
                                             <div className="mem-entry-menu" onClick={event => event.stopPropagation()}>
+                                                {type==="long_term"&&<button onClick={()=>{setEntryMenuId(null);setReview({id:selectedCharId!,single:entry.id});}}><RefreshCw size={13} /><span>重新整理</span></button>}
                                                 <button onClick={() => openEditMemoryEditor(entry)}>
                                                     <Edit3 size={13} />
                                                     <span>编辑</span>
@@ -837,7 +839,7 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
                                                     className="is-danger"
                                                     onClick={() => {
                                                         setEntryMenuId(null);
-                                                        setConfirmDeleteEntryId(entry.id);
+                                                        setConfirmDeleteEntry(entry);
                                                     }}
                                                 >
                                                     <Trash2 size={13} />
@@ -858,6 +860,9 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
                             </div>
                         </div>
                     ))
+                )}
+                {type === "long_term" && entries.length > 0 && (
+                    <button className="mem-review-link mem-review-entry" onClick={()=>setReview({id:selectedCharId!})}>核对重复</button>
                 )}
             </>
         );
@@ -881,10 +886,21 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
         onConfirm={() => { const ids = oldestPreview.ids; setOldestPreview(null); void handleManualSummarize("oldest", ids); }}
         onCancel={() => setOldestPreview(null)} />;
 
+    const reviewSheet = review && selectedCharId===review.id && <MemoryReview key={review.id}
+        id={review.id} name={characters.find(c=>c.character.id===review.id)?.character.name||selectedChar?.name||""}
+        single={review.single} close={()=>setReview(undefined)} changed={()=>{
+            void loadCharacterList();
+            void loadMemoryEntries(review.id,true).then(rows=>{
+                if(detailCharacterRef.current===review.id) setLongTermEntries(rows.filter(r=>r.type==="long_term"));
+            }).catch(()=>showNotice("请重新载入长期记忆"));
+        }} core={()=>{
+            setActiveTab("core");setReview(undefined);
+        }}/>;
     // ── Detail View ──
     if (view === "detail" && selectedChar) {
         return (
             <div className="flex flex-col absolute inset-0 overflow-hidden" style={{ padding: "0 16px" }}>
+                {reviewSheet}
                 {oldestConfirmation}
                 {/* Content */}
                 <div ref={detailScrollRef} onScroll={event => { if (selectedCharId) detailScrollPositions.current.set(selectedCharId + ":" + activeTab, event.currentTarget.scrollTop); }} className="memory-detail-scroll flex-1 overflow-y-auto flex flex-col gap-2 min-h-0">
@@ -1000,7 +1016,7 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
                 })()}
 
                 {/* Confirm delete single entry */}
-                {confirmDeleteEntryId && (
+                {confirmDeleteEntry && (
                     <ConfirmDialog
                         title="确认删除？"
                         message="删除记忆条目后无法恢复。是否继续？"
@@ -1008,10 +1024,10 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
                         variant="danger"
                         confirmLabel="确认删除"
                         onConfirm={() => {
-                            handleDeleteEntry(confirmDeleteEntryId);
-                            setConfirmDeleteEntryId(null);
+                            void handleDeleteEntry([confirmDeleteEntry]);
+                            setConfirmDeleteEntry(null);
                         }}
-                        onCancel={() => setConfirmDeleteEntryId(null)}
+                        onCancel={() => setConfirmDeleteEntry(null)}
                     />
                 )}
 
@@ -1019,15 +1035,15 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
                 {confirmClearAll && (
                     <ConfirmDialog
                         title="确认清除？"
-                        message={activeTab === "core" ? "将清除该角色所有核心记忆，此操作无法恢复。" : "将清除该角色所有长期记忆，此操作无法恢复。"}
+                        message={confirmClearAll[0]?.type === "core" ? "将清除该角色所有核心记忆，此操作无法恢复。" : "将清除该角色所有长期记忆，此操作无法恢复。"}
                         icon={AlertCircle}
                         variant="danger"
                         confirmLabel="确认清除"
                         onConfirm={() => {
-                            handleClearEntries(activeTab === "core" ? "core" : "long_term");
-                            setConfirmClearAll(false);
+                            void handleDeleteEntry(confirmClearAll, true);
+                            setConfirmClearAll(null);
                         }}
-                        onCancel={() => setConfirmClearAll(false)}
+                        onCancel={() => setConfirmClearAll(null)}
                     />
                 )}
             </div>

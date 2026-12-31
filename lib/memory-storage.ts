@@ -9,7 +9,8 @@ import { openIndexedDbAtLeast } from "./idb-open";
 // ── Long-term memory DB (unchanged from v1) ──
 
 const DB_NAME = "ai_phone_memory_db_v1";
-const DB_VERSION = 4;
+const DB_VERSION = 5;
+const REVIEW_STORE = "local_memory_review";
 const SUMMARY_STORE = "summary_progress";
 const STORE_NAME = "memories";
 
@@ -36,6 +37,7 @@ async function openDb(): Promise<IDBDatabase | null> {
     // Open at >= DB_VERSION: a backup restore may have bumped the stored version
     // higher, and opening at a fixed lower version would throw a VersionError.
     const upgrade = (db: IDBDatabase, _oldVersion: number, tx: IDBTransaction | null) => {
+        if (!db.objectStoreNames.contains(REVIEW_STORE)) db.createObjectStore(REVIEW_STORE);
         if (!db.objectStoreNames.contains(SUMMARY_STORE)) db.createObjectStore(SUMMARY_STORE, { keyPath: "characterId" });
         let store: IDBObjectStore;
         if (!db.objectStoreNames.contains(STORE_NAME)) {
@@ -47,7 +49,7 @@ async function openDb(): Promise<IDBDatabase | null> {
     };
     return openIndexedDbAtLeast(DB_NAME, DB_VERSION, upgrade).then(async db => {
         // 旧备份可能把版本升到 4 以上但不包含新进度 store，仅补结构，不改原记录。
-        if (db.objectStoreNames.contains(SUMMARY_STORE)) return db;
+        if (db.objectStoreNames.contains(SUMMARY_STORE) && db.objectStoreNames.contains(REVIEW_STORE)) return db;
         const version = db.version + 1;
         db.close();
         return openIndexedDbAtLeast(DB_NAME, version, upgrade);
@@ -63,12 +65,20 @@ function runRequest<T>(req: IDBRequest<T>): Promise<T> {
 
 // ── Long-term Entry CRUD ──
 
-export async function saveMemoryEntry(entry: MemoryEntry): Promise<void> {
+export async function saveMemoryEntry(entry: MemoryEntry, expected?: MemoryEntry): Promise<void> {
     const db = await openDb();
     if (!db) throw new Error("记忆数据库不可用，未保存");
     try {
         const tx = db.transaction(STORE_NAME, "readwrite");
-        tx.objectStore(STORE_NAME).put(entry);
+        const store = tx.objectStore(STORE_NAME);
+        if (!expected) store.put(entry);
+        else {
+            const read = store.get(entry.id);
+            read.onsuccess = () => {
+                if (!sameMemory(read.result, expected)) return tx.abort();
+                store.put(entry);
+            };
+        }
         await new Promise<void>((res, rej) => {
             tx.oncomplete = () => res();
             tx.onerror = () => rej(tx.error);
@@ -91,7 +101,7 @@ export async function checkMissingEmbedding(entry: MemoryEntry, embedding?: numb
             const request = store.get(entry.id);
             request.onsuccess = () => {
                 const current: MemoryEntry | undefined = request.result;
-                if (current?.type !== "long_term" || current.characterId !== entry.characterId ||
+                if (!sameMemory(current, entry) || current?.type !== "long_term" || current.characterId !== entry.characterId ||
                     current.content !== entry.content || current.createdAt !== entry.createdAt ||
                     current.embedding?.length || !current.content.trim()) return;
                 eligible = true;
@@ -136,34 +146,43 @@ export async function loadMemoryEntriesByType(
     return entries.filter(entry => entry.type === type);
 }
 
-export async function deleteMemoryEntry(id: string): Promise<void> {
-    const db = await openDb();
-    if (!db) return;
-    try {
-        const tx = db.transaction(STORE_NAME, "readwrite");
-        tx.objectStore(STORE_NAME).delete(id);
-        await new Promise<void>((res, rej) => {
-            tx.oncomplete = () => res();
-            tx.onerror = () => rej(tx.error);
-        });
-    } finally {
-        db.close();
-    }
+export async function deleteMemoryEntry(entry: MemoryEntry): Promise<void> {
+    return deleteMemoryEntries([entry.id], [entry]);
 }
 
-export async function deleteMemoryEntries(ids: string[]): Promise<void> {
+export async function deleteMemoryEntries(ids: string[], expected?: MemoryEntry[], clearAll = false): Promise<void> {
     if (ids.length === 0) return;
     const db = await openDb();
-    if (!db) return;
+    if (!db) throw Error("记忆数据库不可用");
     try {
-        const tx = db.transaction(STORE_NAME, "readwrite");
+        const tx = db.transaction([STORE_NAME, REVIEW_STORE], "readwrite");
         const store = tx.objectStore(STORE_NAME);
+        const local = tx.objectStore(REVIEW_STORE);
+        // A stale confirmation must roll back both removals and undo cleanup.
+        if (expected) {
+            const first = expected[0];
+            const read = store.index("by_character_type").getAll([first.characterId, first.type]);
+            read.onsuccess = () => {
+                const current = new Map<string, MemoryEntry>(read.result.map(row => [row.id,row]));
+                if ((clearAll && current.size !== expected.length) || expected.length !== ids.length ||
+                    expected.some((row,i) => row.id !== ids[i] || !sameMemory(current.get(row.id),row))) tx.abort();
+            };
+        }
+        const cursor = local.openCursor();
+        cursor.onsuccess = () => {
+            const item = cursor.result;
+            if (!item) return;
+            const state: LocalReview = item.value;
+            if (state.undo && ids.includes(state.undo.after.id)) item.update({ignored:state.ignored});
+            item.continue();
+        };
         for (const id of ids) {
             store.delete(id);
         }
         await new Promise<void>((res, rej) => {
             tx.oncomplete = () => res();
             tx.onerror = () => rej(tx.error);
+            tx.onabort = () => rej(Error("记忆已变化，请重新核对"));
         });
     } finally {
         db.close();
@@ -178,14 +197,15 @@ export async function deleteCharacterMemories(characterId: string): Promise<void
 export async function deleteCharacterMemoriesByType(
     characterId: string,
     type: MemoryEntry["type"],
+    entries: MemoryEntry[],
 ): Promise<void> {
-    const entries = await loadMemoryEntriesByType(characterId, type);
-    await deleteMemoryEntries(entries.map(e => e.id));
+    if (entries.some(r=>r.characterId!==characterId || r.type!==type)) throw Error("清除范围已变化");
+    await deleteMemoryEntries(entries.map(e => e.id), entries, true);
 }
 
 export async function getAllCharacterIdsWithMemories(): Promise<string[]> {
     const db = await openDb();
-    if (!db) return [];
+    if (!db) throw Error("记忆数据库不可用");
     try {
         const tx = db.transaction(STORE_NAME, "readonly");
         const entries: MemoryEntry[] = await runRequest(tx.objectStore(STORE_NAME).getAll());
@@ -372,4 +392,48 @@ export async function ensureSummaryCycleStart(characterId: string, startedAt: st
 
 export function consumeEventCounter(characterId: string, consumed: number): void {
     if (typeof window !== "undefined") kvSet(EVENT_COUNTER_PREFIX + characterId, String(Math.max(0, getEventCounter(characterId) - consumed)));
+}
+
+export function withoutVector({ embedding, ...row }: MemoryEntry): MemoryEntry {
+    return row;
+}
+export function sameMemory(a: MemoryEntry | undefined, b: MemoryEntry) {
+    return !!a && JSON.stringify(withoutVector(a)) === JSON.stringify(withoutVector(b));
+}
+
+export interface LocalReview {
+    ignored: string[];
+    undo?: { before: MemoryEntry[]; after: MemoryEntry };
+}
+
+export async function readReview(id: string): Promise<LocalReview> {
+    const db = await openDb();
+    if (!db) throw Error("记忆数据库不可用");
+    try {
+        return await runRequest(db.transaction(REVIEW_STORE).objectStore(REVIEW_STORE).get(id)) ?? { ignored: [] };
+    } finally { db.close(); }
+}
+
+// Issue all reads before writing. Keep the validation and writes in the last success callback.
+export async function changeReview(id: string, expected: LocalReview, ids: string[],
+    apply: (rows: (MemoryEntry | undefined)[], store: IDBObjectStore) => LocalReview) {
+    const db = await openDb();
+    if (!db) throw Error("记忆数据库不可用");
+    try {
+        await new Promise<void>((resolve, reject) => {
+            const tx = db.transaction([STORE_NAME, REVIEW_STORE], "readwrite");
+            const store = tx.objectStore(STORE_NAME);
+            const local = tx.objectStore(REVIEW_STORE);
+            const reads = ids.map(key => store.get(key));
+            const state = local.get(id);
+            tx.oncomplete = () => resolve();
+            tx.onabort = () => reject(Error("记录已变化或写入失败，请重新载入"));
+            state.onsuccess = () => {
+                try {
+                    if (JSON.stringify(state.result ?? { ignored: [] }) !== JSON.stringify(expected)) return tx.abort();
+                    local.put(apply(reads.map(r => r.result), store), id);
+                } catch { tx.abort(); }
+            };
+        });
+    } finally { db.close(); }
 }

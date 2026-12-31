@@ -33,6 +33,25 @@ const run=(o)=>summary.runSummarizationPipeline('a','角色',o),auto=()=>summary
 const prior=(t=now-73*H)=>states.set('a',{characterId:'a',completedAt:iso(t),coveredAt:iso(t-1000),coveredIds:[]});
 (async()=>{
 reset();assert.equal(types.activeSummarizationPrompt(config),types.DEFAULT_TIME_SUMMARIZATION_PROMPT);config.summarizationPrompt='custom {{events}}';assert.equal(types.activeSummarizationPrompt(config),config.summarizationPrompt);config.timeSummarizationPrompt='time custom';assert.equal(types.activeSummarizationPrompt(config),'time custom');config.summarizationMode='events';assert.equal(types.activeSummarizationPrompt(config),'custom {{events}}');
+for (const mode of ['time','events']) {
+    reset();
+    const key=mode==='time'?'timeSummarizationPrompt':'summarizationPrompt';
+    Object.assign(config,{summarizationMode:mode,autoSummarizeEnabled:true,[key]:'遗漏材料 {{char}}'});
+    await auto();
+    for (const options of [{automatic:true},{},{force:true},{sinceTimestamp:iso(now-100*H)},{oldestFirst:true}]) {
+        const result=await run(options);
+        assert(!result.success && result.error.includes('{{events}}'));
+    }
+    const preview=await summary.previewOldestSummary('a','角色');
+    assert(preview.error.includes('{{events}}') && preview.count===0 && preview.remaining===4);
+    assert.deepEqual([calls.length,records.size,states.size,counter,coreRuns],[0,0,0,10,0]);
+    config[key]='修正 {{EVENTS}}';
+    const ready=await summary.previewOldestSummary('a','角色');
+    assert.deepEqual(ready.ids,entries.map(e=>'chat:'+e.id));
+    assert((await run({oldestFirst:true,expectedOldestIds:ready.ids})).success);
+    assert.equal(calls.length,1);
+    assert.equal((await summary.previewOldestSummary('a','角色')).total,0);
+}
 reset();prior(now-72*H);entries=seed(4,now-2*H);for(const [at,expected] of [[now-1,false],[now,true]]){clock=at;const d=summary.evaluateTimeSummary(states.get('a'),entries,clock);assert.equal(d.nextAt<=clock,expected)}
 for(const [minutes,expected] of [[59,false],[60,true]]){entries=seed(4,now-minutes*60000-3*60000);assert.equal(summary.evaluateTimeSummary(states.get('a'),entries,now).nextAt<=now,expected)}
 prior(now-96*H);entries=seed(4,now-60000);assert(summary.evaluateTimeSummary(states.get('a'),entries,now).nextAt<=now);assert(summary.evaluateTimeSummary(states.get('a'),entries,now,true).nextAt>now);

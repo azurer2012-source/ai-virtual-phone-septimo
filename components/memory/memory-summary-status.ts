@@ -14,6 +14,7 @@ export function describeMemorySummary(
     const progress = state.progress;
     const blocked = !!progress.attempt || !!progress.automaticHold;
     const parts = [count ? `待整理 ${count} 条` : "没有待整理的新材料"];
+    if ("templateError" in state && state.templateError) return { text: parts[0] + "；" + state.templateError, count, canSummarize: false, needsOldest: false };
     if (!config.autoSummarizeEnabled) parts.push("自动总结已关闭，仍可手动接续");
     if (blocked || count && config.autoSummarizeEnabled && (config.summarizationMode === "time" || count < 4)) parts.push(state.reason);
     if (!blocked && count && config.autoSummarizeEnabled && config.summarizationMode !== "time") parts.push(`按事件整理：当前计数 ${eventCounter} / ${config.summarizationEventInterval}`);

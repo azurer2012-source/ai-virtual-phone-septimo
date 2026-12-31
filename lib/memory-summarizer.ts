@@ -59,11 +59,18 @@ export function evaluateTimeSummary(progress: SummaryProgress, entries: ReturnTy
     return { reason: now >= nextAt ? "待整理" : now < start + 72 * HOUR ? "等待三天周期" : "等待聊天空档（60 分钟）", nextAt };
 }
 
+export function summaryTemplateError(config: ReturnType<typeof loadMemoryConfig>) {
+    return /\{\{events\}\}/i.test(activeSummarizationPrompt(config))
+        ? undefined : "总结提示词缺少 {{events}}，请先在记忆设置中补回材料变量";
+}
+
 export async function inspectTimeSummary(characterId: string) {
     let progress = await loadSummaryProgress(characterId);
     if (!progress.coveredAt) progress.coveredAt = getLastSummarizedTimestamp(characterId) ?? undefined;
     const timeline = await loadFreshSummaryTimeline(characterId);
     const entries = pendingSummaryEntries(characterId, progress, timeline);
+    const templateError = summaryTemplateError(loadMemoryConfig());
+    if (templateError) return { progress, entries, reason: templateError, nextAt: undefined, templateError };
     if (!progress.completedAt && !progress.coveredAt && !progress.cycleStartedAt && entries.length && Date.now() - Date.parse(entries[0].timestamp) < 96 * HOUR) {
         await ensureSummaryCycleStart(characterId, entries[0].timestamp);
         progress = await loadSummaryProgress(characterId);
@@ -99,14 +106,12 @@ export async function runSummarizationPipeline(characterId: string, characterNam
 }
 type SummaryOptions = { force?: boolean; sinceTimestamp?: string; automatic?: boolean; oldestFirst?: boolean; expectedOldestIds?: string[] };
 
-function summaryPromptFor(entries: ReturnType<typeof pendingSummaryEntries>, name: string, config: ReturnType<typeof loadMemoryConfig>): string {
+export function summaryPromptFor(entries: ReturnType<typeof pendingSummaryEntries>, name: string, config: ReturnType<typeof loadMemoryConfig>): string {
     const formatted = formatTimelineForSummarization(entries);
     if (!formatted) return "";
-    return activeSummarizationPrompt(config)
-        .replace(/\{\{char\}\}/gi, name)
-        .replace(/\{\{earliest\}\}/gi, formatted.earliest)
-        .replace(/\{\{latest\}\}/gi, formatted.latest)
-        .replace(/\{\{events\}\}/gi, formatted.eventsText);
+    const fields: Record<string,string> = { char:name, earliest:formatted.earliest, latest:formatted.latest, events:formatted.eventsText };
+    return activeSummarizationPrompt(config).replace(/\{\{(char|earliest|latest|events)\}\}/gi,
+        (_, key: string) => fields[key.toLowerCase()]);
 }
 function oldestBatch(entries: ReturnType<typeof pendingSummaryEntries>, name: string, config: ReturnType<typeof loadMemoryConfig>) {
     let low = 0, high = entries.length;
@@ -119,10 +124,12 @@ function oldestBatch(entries: ReturnType<typeof pendingSummaryEntries>, name: st
 export async function previewOldestSummary(characterId: string, name: string) {
     const progress = await loadSummaryProgress(characterId);
     const entries = pendingSummaryEntries(characterId, progress, await loadFreshSummaryTimeline(characterId));
-    const batch = oldestBatch(entries, name, loadMemoryConfig());
+    const config = loadMemoryConfig();
+    const templateError = summaryTemplateError(config);
+    const batch = templateError ? [] : oldestBatch(entries, name, config);
     return { ids: batch.map(entryKey), total: entries.length, count: batch.length, earliest: batch[0]?.timestamp, latest: batch.at(-1)?.timestamp,
         remaining: entries.length - batch.length,
-        error: entries.length && !batch.length ? "最早的一条完整记录连同提示词已超过约 24000 估算 tokens，无法安全整理；请在原记录处核对，历史未截断或删除" : undefined };
+        error: templateError || (entries.length && !batch.length ? "最早的一条完整记录连同提示词已超过约 24000 估算 tokens，无法安全整理；请在原记录处核对，历史未截断或删除" : undefined) };
 }
 
 /**
@@ -133,6 +140,8 @@ export async function previewOldestSummary(characterId: string, name: string) {
  */
 async function runLockedSummary(characterId: string, characterName: string, options?: SummaryOptions): Promise<SummaryResult> {
     const config = loadMemoryConfig();
+    const error = summaryTemplateError(config);
+    if (error) return { success: false, error };
 
     let progress = await loadSummaryProgress(characterId);
     progress = { ...progress, coveredAt: progress.coveredAt ?? getLastSummarizedTimestamp(characterId) ?? undefined };
@@ -179,7 +188,7 @@ async function runLockedSummary(characterId: string, characterName: string, opti
     const materialHash = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(summaryPrompt)))).map(byte => byte.toString(16).padStart(2, "0")).join("");
     if (options?.force || options?.sinceTimestamp) {
         const prior = await loadMemoryEntriesByType(characterId, "long_term");
-        if (prior.some(e => e.metadata?.summaryMaterialHash === materialHash)) {
+        if (prior.some(e => e.metadata?.summaryMaterialHash === materialHash || (Array.isArray(e.metadata?.priorHashes) && e.metadata.priorHashes.includes(materialHash)))) {
             return { success: true, alreadySaved: true, remaining: pending.length };
         }
     }
@@ -192,11 +201,7 @@ async function runLockedSummary(characterId: string, characterName: string, opti
     };
     // Call LLM for summarization — compatible with all providers
     // label 用于在「底层调用大模型日志」中标识这是记忆总结调用
-    const result = await simpleLLMCall(
-        apiConfig,
-        [{ role: "user", content: summaryPrompt }],
-        { temperature: 0.3, label: `记忆总结·${characterName}` },
-    );
+    const result = await requestSummary(apiConfig, summaryPrompt, characterName);
 
     if (!result.content?.trim()) {
         return fail(result.error ? "总结请求失败，请检查已有接口日志后手动重试" : "LLM 返回了空内容");
@@ -297,4 +302,8 @@ async function runLockedSummary(characterId: string, characterName: string, opti
     }
     wakeMemorySummary(characterId);
     return { success: true, remaining: remaining.length };
+}
+
+export function requestSummary(apiConfig: NonNullable<ReturnType<typeof resolveAuxiliaryApiConfig>>, prompt: string, name: string) {
+    return simpleLLMCall(apiConfig, [{role:"user",content:prompt}], {temperature:0.3,label:"记忆总结·"+name});
 }
