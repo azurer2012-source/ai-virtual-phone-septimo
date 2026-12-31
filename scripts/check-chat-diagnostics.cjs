@@ -107,6 +107,7 @@ window.onerror = message => finish("FAIL " + message);
     check((await loadChatDiagnostics("legacy"))[0]?.id === "existing-round", "database upgrade lost phase-one data");
     const { startBackupTask } = require("./backup-diagnostics");
     const { loadBackupTasks } = require("./chat-diagnostic-trace");
+    require("./chat-diagnostic-trace").saveBackupTask({id:"expired",stage:"打包",state:"returned",at:Date.now()-4*86400_000});
     const attempt = startBackupTask("创建文件", 128 * 1048576, Date.now() - 1200);
     attempt.onShareStage("检查分享支持");
     attempt.onShareStage("系统分享");
@@ -222,6 +223,10 @@ window.onerror = message => finish("FAIL " + message);
     const allRows = await loadChatDiagnostics();
     check(allRows.some(row => row.sessionId === "chat-a" && row.outputIds.includes("reply-a")) &&
         allRows.some(row => row.sessionId === "chat-b" && row.outputIds.includes("reply-b")), "global list lost session identity");
+    const { recentIssues } = require("./diagnostic-issues");
+    const cutoff = Date.now() - 5 * 86400_000;
+    const inRange = recentIssues([{at:cutoff-1},{at:cutoff},{at:cutoff+1}], cutoff+5*86400_000);
+    check(inRange.length===2 && inRange[0].at===cutoff+1 && inRange[1].at===cutoff, "wrong five-day issue boundary");
     const {roundIssues,linkedRetry,unresolvedImages}=require("./diagnostic-issues");
     const success={id:"q",kind:"request",http:200,result:"complete"};
     const incident={id:"m",kind:"tool",result:"complete",mcpErrors:[401]};
@@ -431,7 +436,7 @@ window.onerror = message => finish("FAIL " + message);
     }
     const firstTrace = startChatDiagnostic("retention-1","sentinel-private-session","online",[]);
     const pending = billStep(firstTrace,1,1,true);
-    for(let i=2;i<=16;i++) {
+    for(let i=2;i<=21;i++) {
         const trace=startChatDiagnostic("retention-"+i,"sentinel-private-session","online",[]);
         const initial=billStep(trace,i,1);
         const tool=trace.startStep("tool");
@@ -446,21 +451,21 @@ window.onerror = message => finish("FAIL " + message);
             sample.summary.includes("本条正文开头 "+sharedText.length+" 字符一致"), "first changed message or text offset was not reported");
         trace.finish("complete");
     }
-    check(getCacheDiagnostics().groups.length===16 && getOpusLedger().length===11, "in-flight round was not protected");
+    check(getCacheDiagnostics().groups.length===21 && getOpusLedger().length===21, "in-flight round was not protected");
     firstTrace.finish("complete");
-    check(getOpusLedger().length===11,"pending reply was evicted before observation finished");
+    check(getOpusLedger().length===21,"pending reply was evicted before observation finished");
     pending.finishStep();
     const prefixes=getCacheDiagnostics().groups;
     const ledger=getOpusLedger();
-    check(prefixes.map(group=>group.diagnosticRoundId).join()===Array.from({length:15},(_,i)=>"retention-"+(16-i)).join(), "wrong prefix round retention or ordering");
-    check(ledger.map(group=>group.diagnosticRoundId).join()===Array.from({length:10},(_,i)=>"retention-"+(16-i)).join(), "wrong ledger round retention or ordering");
+    check(prefixes.map(group=>group.diagnosticRoundId).join()===Array.from({length:20},(_,i)=>"retention-"+(21-i)).join(), "wrong prefix round retention or ordering");
+    check(ledger.map(group=>group.diagnosticRoundId).join()===Array.from({length:20},(_,i)=>"retention-"+(21-i)).join(), "wrong ledger round retention or ordering");
     check(prefixes.every(group=>group.entries.length===2) && ledger.every(group=>group.entries.length===2), "a retained round lost a request");
     const prefixJson=exportPrefixDiagnostics(prefixes,"visible");
     const compared = prefixes[0].entries[1];
     check(prefixJson.rounds[0].requests[1].difference.sharedChars === compared.difference.sharedChars &&
         compared.summary.includes("共同正文前缀 "+compared.difference.sharedChars+" 字符"), "summary and exported prefix lengths differ");
     const opusJson=exportOpusDiagnostics(ledger,"visible");
-    check(prefixJson.roundCount===15 && prefixJson.requestCount===30 && opusJson.roundCount===10 && opusJson.requestCount===20, "export counts wrong");
+    check(prefixJson.roundCount===20 && prefixJson.requestCount===40 && opusJson.roundCount===20 && opusJson.requestCount===40, "export counts wrong");
     check(prefixJson.rounds[0].requests[1].baseline===prefixJson.rounds[0].requests[0].request &&
         prefixJson.rounds[0].requests[1].request===opusJson.rounds[0].requests[1].request, "export linkage or shared aliases broken");
     check(!JSON.stringify([prefixJson,opusJson]).includes("sentinel-") && !JSON.stringify(prefixJson).includes("retention-"), "cache export retained privacy sentinel or real IDs");

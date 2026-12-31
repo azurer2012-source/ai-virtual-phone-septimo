@@ -138,13 +138,12 @@ function OpusRequest({ item, focused, single, diagnosticRoundId, onOpenRequest }
     </details>;
 }
 
-export function CacheDiagnosticsPanel({ roundIds, roundOnly = false, focusRequestId, onOpenRequest, sessionLabel, ordinaryUsage, showPauseNotice = true, onShowAll }: {
+export function CacheDiagnosticsPanel({ roundIds, roundOnly = false, focusRequestId, onOpenRequest, sessionLabel, showPauseNotice = true, onShowAll }: {
     roundIds?: Set<string>;
     roundOnly?: boolean;
     focusRequestId?: string;
     onOpenRequest?: (round: string, request: string) => void;
     sessionLabel?: (id: string) => string;
-    ordinaryUsage?: (billedRequestIds: ReadonlySet<string>) => ReactNode;
     showPauseNotice?: boolean;
     onShowAll?: () => void;
 } = {}) {
@@ -293,6 +292,5 @@ export function CacheDiagnosticsPanel({ roundIds, roundOnly = false, focusReques
                 </details>;
             })}
         </details>
-        {ordinaryUsage?.(new Set(opus.flatMap(group => group.entries.map(item => item.id))))}
     </section>;
 }

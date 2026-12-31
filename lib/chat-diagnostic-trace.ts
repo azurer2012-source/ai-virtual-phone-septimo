@@ -54,6 +54,7 @@ export type ChatDiagnostic = {
 };
 
 const retention = 7 * 86400_000;
+const backgroundRetention = 3 * 86400_000;
 const storeName = "rounds";
 let database: Promise<IDBDatabase> | undefined;
 
@@ -431,7 +432,7 @@ function saveBackgroundTask(name: string, index: string, task: ObRetryTask | Mom
         cursor.onsuccess = () => {
             const row = cursor.result;
             if (!row) return;
-            if (Number(row.key) < Date.now() - retention || ++count > 500) row.delete();
+            if (Number(row.key) < Date.now() - backgroundRetention || ++count > 500) row.delete();
             row.continue();
         };
     }).catch(() => undefined);
@@ -441,7 +442,7 @@ async function loadBackgroundTasks<T>(name: string, index: string): Promise<T[]>
     const db = await openDiagnosticDatabase();
     return new Promise((resolve, reject) => {
         const request = db.transaction(name).objectStore(name).index(index)
-            .getAll(IDBKeyRange.lowerBound(Date.now() - retention));
+            .getAll(IDBKeyRange.lowerBound(Date.now() - backgroundRetention));
         request.onsuccess = () => resolve(request.result);
         request.onerror = () => reject(request.error);
     });

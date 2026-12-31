@@ -24,7 +24,6 @@ const settings = {enabled:true,requestMode:"server",provider:"openai",baseUrl:"h
 imports["./settings-storage"] = {loadImageGenerationSettings:()=>settings};
 imports["./media-cache-storage"] = {storeMediaBlob:async()=>"chat-ref"};
 load("abort-utils");
-const log = load("moment-photo-log");
 let posts=[], failSave=false, failCommit=false, writes=0;
 imports["./chat-asset-storage"] = {saveChatImageToIndexedDB:async()=>{writes++;if(failSave)throw Error("storage");return "asset"}};
 const update=(id,patch)=>{const i=posts.findIndex(p=>p.id===id);if(i>=0)return posts[i]={...posts[i],...patch}};
@@ -254,9 +253,6 @@ async function checkPostTasks() {
     assert.equal(requests.length,1);
     assert.match(requests[0][0],/^https:\/\/proxy\.invalid/);
     assert.equal(logs.has("float.moment.photo.log.v1"),false);
-    logs.set("float.moment.photo.log.v1", JSON.stringify([{id:"old",time:1,steps:["完成"]}]));
-    assert.equal(log.photoLogs().length,1);
-    log.clearPhotoLogs(); assert.equal(log.photoLogs().length,0);
     requests=[]; settings.requestMode="server";
     await checkUnconfirmed();
     console.log("PASS stale pending, late success, no auto retry, tagged post and side actions, missing character/API, scheduled/immediate post linkage, duplicate, invalid, HTTP 429, single POST, proxy, direct download failure, broken stream, concurrent retry, asset reuse, chat compatibility and log privacy");

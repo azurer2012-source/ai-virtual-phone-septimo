@@ -2,6 +2,12 @@ import { isToolAnomaly, type ChatDiagnostic, type DiagnosticStep } from "./chat-
 import type { ObRetryTask } from "./ob-write-guard";
 import type { ImageDiagnostic } from "./image-diagnostics";
 
+export const MODEL_ROUND_LIMIT = 80;
+
+export function recentIssues<T extends { at: number }>(events: T[], now = Date.now()) {
+    return events.filter(event => event.at >= now - 5 * 86400_000).sort((a, b) => b.at - a.at);
+}
+
 export function failedStep(step: DiagnosticStep) {
     if (step.result === "cancelled" || step.result === "skipped") return false;
     if (step.kind === "tool") return isToolAnomaly(step);

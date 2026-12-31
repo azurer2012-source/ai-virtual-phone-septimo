@@ -4,13 +4,12 @@ import { Bell, ChevronDown, ChevronUp, Database, ImageIcon, ListChecks, Messages
 import { useEffect, useLayoutEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { diagnosticsForMessage, isUnreadProactiveFailure, loadChatDiagnostics, markProactiveFailuresSeen, type ChatDiagnostic, type DiagnosticMessageTarget, type DiagnosticMode } from "@/lib/chat-diagnostic-trace";
 import { getCacheDiagnostics, getOpusLedger } from "@/lib/cache-diagnostics";
-import { photoLogs, clearPhotoLogs } from "@/lib/moment-photo-log";
 import { imageDiagnosticWriteFailed } from "@/lib/image-diagnostics";
 import { loadMcpDiagnostics, type McpDiagnostic } from "@/lib/mcp-diagnostics";
 import { readPhotoDiagnostics } from "@/lib/moment-photo";
 import type { ImageDiagnostic, ImageDiagnosticTarget } from "@/lib/image-diagnostics";
 import { CacheDiagnosticsPanel } from "./cache-diagnostics-panel";
-import { failedStep, linkedRetry, roundIssues, unresolvedImages } from "@/lib/diagnostic-issues";
+import { MODEL_ROUND_LIMIT, recentIssues, failedStep, linkedRetry, roundIssues, unresolvedImages } from "@/lib/diagnostic-issues";
 import { MemoryDetail, RequestDiagnosticDetail } from "./request-diagnostic-detail";
 import { ApiLogEntry } from "./api-log-entry";
 import { getApiLogs } from "@/lib/api-log-store";
@@ -101,26 +100,6 @@ function DiagnosticSection({ section, title, count, standaloneCount, expanded, h
             </div>
         </div>
     );
-}
-
-function LegacyPhotoLogs() {
-    const [rows, setRows] = useState(() => {
-        try { return photoLogs().reverse(); } catch { return null; }
-    });
-    const [failed, setFailed] = useState(false);
-    if (rows?.length === 0) return null;
-    return <details className="chat-diagnostics-entry">
-        <summary>旧版朋友圈配图记录{rows ? " · " + rows.length + " 条" : "读取失败"}</summary>
-        <p>可能与上方记录重复，不计入尝试次数。收到响应头不代表已出图。</p>
-        {rows?.map((row, i) => <details key={i}>
-            <summary>{new Date(row.time).toLocaleString()} · {row.manual ? "手动" : "自动"}</summary>
-            <p>{row.steps.join(" → ")}</p>
-        </details>)}
-        <button type="button" className="ui-btn" onClick={() => {
-            try { clearPhotoLogs(); setRows([]); } catch { setFailed(true); }
-        }}>仅清除旧版配图记录</button>
-        {failed && <p role="alert">清除失败，请检查浏览器存储权限。</p>}
-    </details>;
 }
 
 const mcpHints: Record<string, string> = {
@@ -450,10 +429,6 @@ export function ChatDiagnosticsDialog({ inline = false, away = false, sessionId,
             <ul className="space-y-2">
                 {steps.map(step => {
                     const snapshot = snapshots.get(step.id);
-                    if (section === "cache") return <li key={step.id}>
-                        <div>步骤 {numbers.get(step.id)} · 缓存读取 {step.usage?.read ?? "未报告"} · 写入 {step.usage?.write ?? "未报告"}</div>
-                        {step.cachePolicy && <div>{step.cachePolicy}</div>}
-                    </li>;
                     const errors = section === "tools" ? mcpErrors.filter(item => item.toolStepId === step.id) : [];
                     return <li key={step.id}>
                         {section === "tools" && step.id === selectedRequestId && step.ob && <strong className="block">关联的原工具调用</strong>}
@@ -644,7 +619,7 @@ export function ChatDiagnosticsDialog({ inline = false, away = false, sessionId,
         if (!globalView && !visibleTasks.length) return null;
         return <DiagnosticSection section="background" key="background" title={title} count={backgroundCount}
             expanded={expandedSection === "background"} onToggle={() => toggleSection("background")}>
-            {!backgroundCount && !unavailable.length && <p>暂无记录。</p>}
+            {!backgroundCount && !unavailable.length && <p>最近 3 天暂无后台任务。</p>}
             {[...visiblePosts.map(task => ({ at: task.at, node: renderPost(task) })),
               ...visibleBackups.map(task => ({ at: task.at, node: renderBackup(task) })),
               ...visibleCalendar.map(task => ({ at: task.at, node: renderCalendar(task) }))]
@@ -669,7 +644,8 @@ export function ChatDiagnosticsDialog({ inline = false, away = false, sessionId,
         for (const task of visibleCalendar) events.push({ at: task.at, node: renderCalendar(task) });
         for (const task of visibleBackups) events.push({ at: task.at, node: renderBackup(task) });
         for (const task of visibleTasks) if (!merged.has(task.id)) events.push({ at: task.finishedAt ?? task.due, node: renderRetry(task) });
-        return events.length ? events.sort((a, b) => b.at - a.at).map(event => event.node) : unavailable.length ? null : <p>暂无异常。</p>;
+        const recent = recentIssues(events);
+        return recent.length ? recent.map(event => event.node) : unavailable.length ? null : <p>最近 5 天暂无异常。</p>;
     };
 
     const handleKeyDown = (event: KeyboardEvent<HTMLElement>) => {
@@ -738,7 +714,8 @@ export function ChatDiagnosticsDialog({ inline = false, away = false, sessionId,
                 ] as const).map(([section, title]) => {
                     if (section === "background") return renderBackground(title);
                     if (section === "proactive" && !globalView && !roundsInSection("proactive").length) return null;
-                    const rows = section === "images" ? [] : roundsInSection(section);
+                    const records = section === "images" || section === "cache" ? [] : roundsInSection(section);
+                    const rows = unfiltered && section === "requests" ? records.slice(0, MODEL_ROUND_LIMIT) : records;
                     const count = section === "images" ? visibleImages.length : rows.length;
                     const expanded = expandedSection === section;
                     return <DiagnosticSection section={section} key={section} title={title} count={section === "cache" ? undefined : count}
@@ -752,24 +729,14 @@ export function ChatDiagnosticsDialog({ inline = false, away = false, sessionId,
                             onOpenRequest={(round, request) => openRequestSection("requests", round, request)}
                             sessionLabel={sessionLabel}
                             showPauseNotice={unfiltered}
-                            ordinaryUsage={billedRequestIds => {
-                                const unbilled = rows.map(round => ({ round, steps: stepsInSection(round, "cache").filter(step =>
-                                    (!cacheFocus || step.id === cacheFocus) && !billedRequestIds.has(step.id) && (step.usage?.read !== undefined || step.usage?.write !== undefined))
-                                })).filter(item => item.steps.length);
-                                if (!unbilled.length) return null;
-                                return <details className="chat-diagnostics-entry">
-                                    <summary>其他请求的缓存用量</summary>
-                                    {unbilled.map(({ round, steps }) => renderRound(round, "cache", steps))}
-                                </details>;
-                            }}
                         /> : <>
+                            {unfiltered && section === "requests" && count > 0 && <p className="chat-diagnostics-meta">显示最近 7 天内最多 {MODEL_ROUND_LIMIT} 轮请求。</p>}
                             {section === "tools" && standaloneEvents.map(event => event.node)}
                             {count === 0 && !(section === "images" && imageWriteFailed) && !(section === "tools" && standalone.length) && !unavailable.length &&
                                 <p>{section === "images" && unfiltered ? "暂无近期图片生成记录。" : "暂无记录。"}</p>}
                             {section === "images" ? visibleImages.map(image => renderImage(image))
                                 : rows.map(round => renderRound(round, section))}
                         </>)}
-                        {expanded && unfiltered && section === "images" && <LegacyPhotoLogs />}
                     </DiagnosticSection>;
                 })}
             </>}
