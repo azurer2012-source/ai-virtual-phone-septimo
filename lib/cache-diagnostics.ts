@@ -1,7 +1,7 @@
-import { observeWrite, verifyCoverage } from "./history-window";
+import { observeWrite, verifyCoverage, onCoverageSaved } from "./history-window";
 import type { LlmRequestPayload } from "./llm-provider-adapter";
-import type { DiagnosticRequestSource, ProactiveDiagnostic } from "./chat-diagnostic-trace";
-import { createDiagnosticRoundBuffer, nextDiagnosticOrder, type DiagnosticRoundHandle } from "./diagnostic-round-buffer";
+import { openDiagnosticDatabase, type DiagnosticRequestSource, type ProactiveDiagnostic } from "./chat-diagnostic-trace";
+import { createDiagnosticRoundBuffer, nextDiagnosticOrder, type DiagnosticRoundHandle, type StoredRound } from "./diagnostic-round-buffer";
 
 export const PREFIX_ROUND_LIMIT = 20;
 export const OPUS_ROUND_LIMIT = 20;
@@ -43,18 +43,77 @@ export type CacheSnapshot = {
     response?: { completedAt: string; elapsedMs: number; status?: number; outcome: string;
         cachedTokens?: number; inputTokens?: number; cacheReported: boolean };
 };
+const collectionKey = "float.cache.prefix.enabled";
+const prefixClearKey = "float.cache.prefix.cleared";
+const ledgerClearKey = "float.cache.opus.cleared";
 let enabled = true;
+let storageError = false;
+let settingWriteFailed = false;
+let loading = typeof window !== "undefined";
+function readSetting(key: string) {
+    try { return typeof window === "undefined" ? null : localStorage.getItem(key); }
+    catch { storageError = true; return undefined; }
+}
+function collectionAllowed() {
+    const setting = readSetting(collectionKey);
+    return !settingWriteFailed && (setting === null || setting === "on");
+}
+enabled = collectionAllowed();
+// The synchronous signal survives navigation before IndexedDB opens. If writing
+// it fails, the database can still advance its own generation independently.
+function clearState(key: string) {
+    const signal = readSetting(key);
+    return { key, signal, revision: signal, base: signal, clearing: false };
+}
+const prefixState = clearState(prefixClearKey);
+const ledgerState = clearState(ledgerClearKey);
+function markCleared(state: ReturnType<typeof clearState>) {
+    const revision = crypto.randomUUID();
+    // Bind a deferred clear to the generation the user actually saw. A
+    // blocked read must not replace the last known signal with undefined.
+    if (!state.clearing) state.base = state.revision;
+    try {
+        if (typeof window !== "undefined") localStorage.setItem(state.key, revision);
+        state.signal = revision;
+    } catch { storageError = true; }
+    state.revision = revision;
+    state.clearing = true;
+}
 export const cacheDiagnosticsEvent = "cache-diagnostics-change";
-function notify() { if (typeof window !== "undefined") window.dispatchEvent(new Event(cacheDiagnosticsEvent)); }
+function refresh() { if (typeof window !== "undefined") window.dispatchEvent(new Event(cacheDiagnosticsEvent)); }
+let scheduled = false;
+function notify() {
+    if (!loading && !scheduled && typeof window !== "undefined") {
+        scheduled = true;
+        queueMicrotask(() => {
+            scheduled = false;
+            flushChanges();
+        });
+    }
+    refresh();
+}
 const prefixBuffer = createDiagnosticRoundBuffer<CacheSnapshot>(PREFIX_ROUND_LIMIT, notify);
 export function getCacheDiagnostics() {
-    return { enabled, snapshots: prefixBuffer.items(), groups: prefixBuffer.groups() };
+    return { enabled, loading, storageError, snapshots: prefixBuffer.items(), groups: prefixBuffer.groups() };
 }
 export function hasCacheRequestBody(id?: string) {
     return id !== undefined && !!prefixBuffer.get(id)?.body;
 }
-export function setCacheDiagnostics(enabledValue: boolean) { enabled = enabledValue; if (!enabled) prefixBuffer.clear(); notify(); }
-export function clearCacheDiagnostics() { prefixBuffer.clear(); notify(); }
+export function setCacheDiagnostics(enabledValue: boolean) {
+    enabled = enabledValue;
+    try {
+        if (typeof window !== "undefined") localStorage.setItem(collectionKey, enabled ? "on" : "off");
+        settingWriteFailed = false;
+    } catch { storageError = settingWriteFailed = true; enabled = false; }
+    if (!enabled) clearCacheDiagnostics();
+    else notify();
+}
+export function clearCacheDiagnostics() {
+    markCleared(prefixState);
+    prefixBuffer.clear();
+    prefixBuffer.takeChanges();
+    notify();
+}
 const serialize = (value: unknown) => JSON.stringify(value) ?? "";
 function messageText(content: unknown): string {
     if (typeof content === "string") return content;
@@ -164,19 +223,21 @@ export function selectCacheComparison(requestId: string, comparisonId?: string) 
         if (!comparison || comparison.id === item.id || comparison.session !== item.session) return;
         setComparison(item, comparison, "manual");
     }
+    prefixBuffer.touch(requestId);
     notify();
 }
 
 type CaptureContext = { trace?: DiagnosticRoundHandle; requestNumber?: number; toolStepIds?: string[]; trigger?: ProactiveDiagnostic["kind"]; bodyText?: string };
 
-function releasePrefixBodies() {
+function releasePrefixBodies(items = prefixBuffer.items(), touch = (item: CacheSnapshot) => prefixBuffer.touch(item.id)) {
     let retained = 0;
-    for (const item of prefixBuffer.items().sort((a, b) => b.sentOrder - a.sentOrder)) {
+    for (const item of items.sort((a, b) => b.sentOrder - a.sentOrder)) {
         if (!item.body) continue;
         if (retained + item.bodyChars <= PREFIX_BODY_BUDGET) {
             retained += item.bodyChars;
             continue;
         }
+        touch(item);
         item.body = undefined;
         item.markers = [];
         item.bodyReleased = true;
@@ -184,7 +245,20 @@ function releasePrefixBodies() {
     }
 }
 
+function linkPreviousCycle(current: CacheSnapshot) {
+    // The mutable UI comparison can point to an arbitrary sample. Keep a separate
+    // link to the actual preceding main, including failed and unsaved attempts.
+    const cycle = current.history?.cycleId;
+    if (cycle && current.history?.coverage) {
+        current.previousCycleRequest = prefixBuffer.items()
+            .filter(p => p.sentOrder < current.sentOrder && p.history?.cycleId === cycle && p.session === current.session &&
+                p.source?.kind !== "tool_result" && p.source?.kind !== "follow_up")
+            .sort((a,b) => b.sentOrder-a.sentOrder)[0]?.id;
+    }
+}
+
 export function captureCacheRequest(payload: LlmRequestPayload, session?: string, requestId?: string, source?: DiagnosticRequestSource, context?: CaptureContext) {
+    syncClears();
     if (!enabled || !session) return;
     // Do not retain headers, credentials in URLs, or background requests.
     const endpoint = payload.url.split(/[?#]/)[0].replace(/\/\/[^/]*@/, "//");
@@ -199,15 +273,7 @@ export function captureCacheRequest(payload: LlmRequestPayload, session?: string
         trigger: context?.trigger, sentOrder: nextDiagnosticOrder(), model: typeof payload.body.model === "string" ? payload.body.model : undefined,
         bodyChars: bodyText.length, bodyReleased, providerKind: payload.providerKind, source,
         markers: bodyReleased ? [] : payload.messagesForLog.map(message => message.marker), summary: "" };
-    // The mutable UI comparison can point to an arbitrary sample. Keep a separate
-    // link to the actual preceding main, including failed and unsaved attempts.
-    const cycle = current.history?.cycleId;
-    if (cycle && coverage) {
-        current.previousCycleRequest = prefixBuffer.items()
-            .filter(p => p.history?.cycleId === cycle && p.session === session &&
-                p.source?.kind !== "tool_result" && p.source?.kind !== "follow_up")
-            .sort((a,b) => b.sentOrder-a.sentOrder)[0]?.id;
-    }
+    linkPreviousCycle(current);
     if (!prefixBuffer.add(current, context?.trace)) return;
     defaultComparison(current);
     releasePrefixBodies();
@@ -290,10 +356,22 @@ const opusBuffer = createDiagnosticRoundBuffer<OpusEntry>(OPUS_ROUND_LIMIT, noti
 const completedTickets = new WeakSet<OpusTicket>();
 const seenGenerations = new Set<string>();
 export function startOpusCapture(ticket: OpusTicket, trace?: DiagnosticRoundHandle) {
+    syncClears();
     opusBuffer.add({ ...ticket, outcome: "pending" }, trace, ticket.round);
+    const coverage = ticket.policy?.history?.coverage;
+    if (coverage) onCoverageSaved?.(coverage, () => {
+        opusBuffer.touch(ticket.id);
+        prefixBuffer.touch(ticket.id);
+        notify();
+    });
     notify();
 }
-export function clearOpusLedger() { opusBuffer.clear(); notify(); }
+export function clearOpusLedger() {
+    markCleared(ledgerState);
+    opusBuffer.clear();
+    opusBuffer.takeChanges();
+    notify();
+}
 export function getOpusLedger() {
     return opusBuffer.groups().filter(group => group.entries.length).map(group => ({
         ...group,
@@ -331,3 +409,220 @@ export function recordOpus(ticket: OpusTicket, outcome: string, usage?: Record<s
     opusBuffer.finish(ticket.id);
     notify();
 }
+
+// The durable copy belongs to this browser's diagnostic database, never to chat backups or exports.
+// Only update touched rounds so another tab's independent requests are not overwritten.
+let storage: IDBDatabase | undefined;
+
+function failedStorage() {
+    storageError = true;
+    refresh();
+}
+
+// A suspended tab can receive a late usage callback before its storage event.
+function syncClears() {
+    const prefix = readSetting(prefixClearKey);
+    const ledger = readSetting(ledgerClearKey);
+    if (typeof window !== "undefined") {
+        enabled = collectionAllowed() && prefix !== undefined;
+        if (!enabled) {
+            prefixBuffer.clear();
+            prefixBuffer.takeChanges();
+        }
+    }
+    for (const [signal, state, buffer] of [
+        [prefix, prefixState, prefixBuffer], [ledger, ledgerState, opusBuffer],
+    ] as const) {
+        if (signal === undefined || signal === state.signal) continue;
+        state.signal = state.revision = signal;
+        state.clearing = false;
+        buffer.clear();
+        buffer.takeChanges();
+    }
+}
+if (typeof window !== "undefined") window.addEventListener?.("storage", event => {
+    if (event.key && ![collectionKey, prefixClearKey, ledgerClearKey].includes(event.key)) return;
+    syncClears();
+    refresh();
+});
+
+// IndexedDB serializes writers across tabs. Keep pending rounds in their owner's
+// live buffer, but never let a late write displace a newer durable round.
+function trimSharedRounds(store: IDBObjectStore, limit: number) {
+    const index = store.index("order");
+    if (store.name === "opusLedger") {
+        const keys = index.getAllKeys();
+        keys.onsuccess = () => {
+            for (const key of keys.result.slice(0, -limit)) store.delete(key);
+        };
+        return;
+    }
+    const rows = index.getAll();
+    rows.onsuccess = () => {
+        const kept = (rows.result as StoredRound<CacheSnapshot>[]).reverse();
+        for (const row of kept.splice(limit)) store.delete(row.round);
+        const changed = new Set<StoredRound<CacheSnapshot>>();
+        const owners = new Map<CacheSnapshot, StoredRound<CacheSnapshot>>();
+        for (const row of kept) for (const item of row.entries) owners.set(item, row);
+        releasePrefixBodies([...owners.keys()], item => changed.add(owners.get(item)!));
+        for (const row of changed) store.put(row);
+    };
+}
+
+// Commit the handoff before navigation. A reload can abort callbacks waiting
+// on index reads, so draining, pruning and removing the handoff are atomic.
+const cacheStores = ["cachePrefixes", "opusLedger", "cachePending", "cacheRevisions"];
+// Compound keys group batches by destination, then send order and unique ID.
+const pendingRange = (name: string) => IDBKeyRange.bound([name], [name, []]);
+type Revision = { signal: string | null; revision: string | null };
+type PendingBatch = {
+    revision: string | null;
+    clear?: boolean;
+    base?: string | null;
+    signal?: string | null;
+    rows: { round: string; entries: unknown[] }[];
+};
+function drainChanges(db: IDBDatabase) {
+    const tx = db.transaction(cacheStores, "readwrite");
+    const pending = tx.objectStore("cachePending");
+    const revisions = tx.objectStore("cacheRevisions");
+    const completed: (() => void)[] = [];
+    for (const [name, state, buffer] of [
+        ["cachePrefixes", prefixState, prefixBuffer], ["opusLedger", ledgerState, opusBuffer],
+    ] as const) {
+        const prefix = name === "cachePrefixes";
+        const range = pendingRange(name);
+        const saved = revisions.get(name);
+        const batches = pending.getAll(range);
+        batches.onsuccess = () => {
+            const signal = readSetting(state.key);
+            if (signal === undefined) {
+                tx.abort();
+                return;
+            }
+            const previous = saved.result as Revision | undefined;
+            const changes = batches.result as PendingBatch[];
+            // Missing metadata with a nonempty signal may be an interrupted
+            // pre-upgrade clear. Never silently adopt unversioned private rows.
+            const confirmed = previous?.signal === signal ? previous.revision : signal;
+            let revision = confirmed;
+            for (const batch of changes) {
+                if (!batch.clear || batch.revision === revision) continue;
+                if (batch.signal === undefined || batch.base === undefined) {
+                    // No safe target. Keep the intent and block restoration.
+                    tx.abort();
+                    return;
+                }
+                // Several tabs can clear the same confirmed generation before
+                // a drain. In queue order the last such clear supersedes the rest.
+                if (batch.signal === signal && (batch.base === confirmed || batch.base === revision)) {
+                    revision = batch.revision;
+                }
+            }
+            const store = tx.objectStore(name);
+            const reset = previous ? previous.revision !== revision : revision !== null;
+            if (reset) store.clear();
+            if (!previous || reset || previous.signal !== signal) revisions.put({ signal, revision }, name);
+            if (changes.length) {
+                if (!prefix || collectionAllowed()) {
+                    for (const batch of changes) {
+                        if (batch.revision !== revision) continue;
+                        for (const row of batch.rows) {
+                            if (row.entries.length) store.put(row);
+                            else store.delete(row.round);
+                        }
+                    }
+                    trimSharedRounds(store, prefix ? PREFIX_ROUND_LIMIT : OPUS_ROUND_LIMIT);
+                }
+                pending.delete(range);
+            }
+            completed.push(() => {
+                if (state.signal !== signal) return;
+                if (state.clearing && state.revision !== revision &&
+                    !changes.some(batch => batch.clear && batch.revision === state.revision)) return;
+                // A peer cleared through IndexedDB alone. Even early buffers
+                // with the old generation must not be relabelled as new.
+                if (state.revision !== revision) {
+                    buffer.clear();
+                    buffer.takeChanges();
+                    if (!loading) refresh();
+                }
+                state.revision = revision;
+                state.clearing = false;
+            });
+        };
+    }
+    return new Promise<void>((resolve, reject) => {
+        tx.onabort = () => reject(tx.error);
+        tx.oncomplete = () => {
+            for (const confirm of completed) confirm();
+            resolve();
+        };
+    });
+}
+
+function flushChanges() {
+    syncClears();
+    const prefixes = prefixBuffer.takeChanges();
+    const ledger = opusBuffer.takeChanges();
+    if (!storage || (!prefixes.length && !ledger.length && !prefixState.clearing && !ledgerState.clearing)) return;
+    try {
+        const tx = storage.transaction(cacheStores, "readwrite");
+        tx.onabort = failedStorage;
+        const pending = tx.objectStore("cachePending");
+        for (const [name, changes, state] of [
+            ["cachePrefixes", prefixes, prefixState],
+            ["opusLedger", ledger, ledgerState],
+        ] as const) {
+            const { signal, revision, clearing } = state;
+            if (revision === undefined || (!changes.length && !clearing)) continue;
+            const rows = name === "cachePrefixes" && !enabled ? [] : changes;
+            const clear = clearing && signal !== revision;
+            pending.put({ revision, rows, signal, clear, base: clear ? state.base : undefined },
+                [name, nextDiagnosticOrder(), crypto.randomUUID()]);
+        }
+        tx.commit?.();
+        void drainChanges(storage).catch(failedStorage);
+    } catch { failedStorage(); }
+}
+
+async function restoreDiagnostics() {
+    if (!loading) return;
+    try {
+        const prefixAtStart = prefixState.signal;
+        const ledgerAtStart = ledgerState.signal;
+        storage = await openDiagnosticDatabase();
+        await drainChanges(storage);
+        const tx = storage.transaction(["cachePrefixes", "opusLedger"]);
+        const prefixes = tx.objectStore("cachePrefixes").getAll();
+        const ledger = tx.objectStore("opusLedger").getAll();
+        await new Promise<void>((resolve, reject) => {
+            tx.oncomplete = () => resolve();
+            tx.onabort = () => reject(tx.error);
+        });
+        syncClears();
+        if (enabled && !prefixState.clearing && prefixAtStart === prefixState.signal) {
+            const early = prefixBuffer.items().sort((a,b) => a.sentOrder - b.sentOrder);
+            prefixBuffer.restore(prefixes.result as StoredRound<CacheSnapshot>[]);
+            for (const item of early) {
+                if (!item.previousCycleRequest) linkPreviousCycle(item);
+                if (!item.previousRequestId) defaultComparison(item);
+                prefixBuffer.touch(item.id);
+            }
+            releasePrefixBodies();
+        }
+        if (!ledgerState.clearing && ledgerAtStart === ledgerState.signal) {
+            const saved = ledger.result as StoredRound<OpusEntry>[];
+            for (const group of saved) for (const item of group.entries) {
+                if (item.outcome === "pending") item.outcome = "interrupted";
+                if (item.generation) seenGenerations.add(item.generation);
+            }
+            opusBuffer.restore(saved);
+        }
+    } catch { failedStorage(); }
+    finally {
+        loading = false;
+        notify();
+    }
+}
+export const cacheDiagnosticsReady = restoreDiagnostics();

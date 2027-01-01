@@ -17,6 +17,7 @@ export type HistoryWindowDiagnostic = {
 };
 export type WindowJob = { retry?: boolean; saved?: (offlineTurnId?: string) => void };
 type Wire = { role: string; content: unknown; tool_calls?: unknown };
+type EventGroup = { count: number; direct: number; expected?: string; invalidIdentity?: boolean; sources: string[]; tags: string[]; categories: string[] };
 type Draft = {
     key: string; version: string; mode: string; budget: number; growth: number; enabled: boolean;
     blocked?: boolean; continuation?: boolean; old?: Anchor; job: WindowJob; round: string; observe: boolean;
@@ -26,7 +27,7 @@ type Draft = {
     stats?: string; sent?: LlmRequestMessage[]; first?: string[];
     diagnostic?: HistoryWindowDiagnostic;
     implicit?: boolean;
-    events?: Map<number, { count: number; direct: number; expected?: string; sources: string[]; tags: string[]; categories: string[] }>;
+    events?: Map<number, EventGroup>;
     rendered?: string[]; pendingInput?: boolean; inputKeys?: string[];
     momentPrefix?: string[];
     momentCut?: MomentCut;
@@ -129,6 +130,7 @@ job, key, old, version: fingerprint([version, budget, growth]), mode, budget, gr
                     if (coverage) {
                         coverage.saved = true;
                         if (typeof turn === "string" && turn.trim() && !turn.startsWith("offline_pending_")) coverage.savedPair = pairKey(turn);
+                        try { saveListeners.get(coverage)?.(); } catch { /* Optional diagnostics only. */ }
                     }
                     localStorage.removeItem(guardPrefix + key);
                     if (d.proposed.writes >= 2) notifyPause();
@@ -252,6 +254,7 @@ export function chooseStart(d: Draft, pool: Item[], history: ChatMessage[], base
         d.events = new Map();
         d.completeReplies = new Set();
         let index = 0;
+        const identities = new Set<string>();
         const parts: string[] = [];
         const finish = () => {
             const group = d.events!.get(index);
@@ -260,9 +263,18 @@ export function chooseStart(d: Draft, pool: Item[], history: ChatMessage[], base
         };
         for (const item of selected) {
             if (item.kind === "history") { finish(); index++; continue }
-            const group = d.events.get(index) ?? { count: 0, direct: 0, sources: [], tags: [], categories: [] };
+            const group: EventGroup = d.events.get(index) ?? { count: 0, direct: 0, sources: [], tags: [], categories: [] };
             const category = item.direct ? "direct" : item.category ?? "other";
-            group.sources.push(fingerprint([category, id(item)]));
+            const source = fingerprint([category, id(item)]);
+            if (!item.entryId?.trim() || !item.sourceTag?.trim() || identities.has(item.entryId)) group.invalidIdentity = true;
+            if (category === "moments" && item.entryId?.startsWith("moment-batch:")) {
+                try {
+                    const [post, batch, at] = JSON.parse(item.entryId.slice("moment-batch:".length));
+                    if (!post?.trim() || !batch?.trim() || !Number.isFinite(at)) group.invalidIdentity = true;
+                } catch { group.invalidIdentity = true; }
+            }
+            identities.add(item.entryId);
+            group.sources.push(source);
             group.tags.push(item.sourceTag);
             group.categories.push(category);
             group.count++;
@@ -497,7 +509,7 @@ function pairKey(turn: string) {
 }
 
 type EventCoverage = {
-    segments?: Segment[]; fixed?: Fixed; savedPair?: string; verified?: boolean; size?: number; guard?: boolean;
+    segments?: Segment[]; fixed?: Fixed; mixedFixed?: Fixed; savedPair?: string; verified?: boolean; size?: number; guard?: boolean;
     budget: number; limit: number; remaining?: number;
     a?: number; aBlock?: number; b?: number; before: number; after: number; ambiguous: number;
     start?: number; end?: number; chars?: number; candidate?: number; candidateKey?: string; tokens?: number;
@@ -505,6 +517,11 @@ type EventCoverage = {
     state: "observe" | "skip";
     skip?: "missing" | "mixed" | "boundary" | "retry";
 };
+const saveListeners = new WeakMap<EventCoverage, () => void>();
+export function onCoverageSaved(coverage: EventCoverage, listener: () => void) {
+    if (!coverage.saved) saveListeners.set(coverage, listener);
+}
+
 function locateEvents(d: Draft, wire: Wire[], open: number, end: number): EventCoverage {
     const limit = d.budget + d.growth;
     const result: EventCoverage = {
@@ -548,7 +565,12 @@ function locateEvents(d: Draft, wire: Wire[], open: number, end: number): EventC
         result.start = result.end = result.chars = result.candidate = result.tokens = undefined;
         result.candidateKey = undefined;
     };
+    let passedFirst = false;
+    let invalidIdentity = false;
     for (const [index, group] of d.events) {
+        const firstAfter = index > end && !passedFirst;
+        if (index > end) passedFirst = true;
+        invalidIdentity ||= !!group.invalidIdentity;
         const leading = index === 0;
         const pos = leading ? open : (positions.get(history(index - 1)) ?? -1) + 1;
         const event = wire[pos], m = sent[pos];
@@ -577,8 +599,9 @@ function locateEvents(d: Draft, wire: Wire[], open: number, end: number): EventC
         else if (!text || group.expected !== fingerprint(text)) segment.reason = leading ? "opening" : "content";
         if (segment.reason) {
             result.ambiguous += group.direct;
-            if (result.fixed && (pos <= (result.fixed.reply ?? result.fixed.end) || close < 0 ||
-                positions.get(history(index)) !== pos+1)) result.fixed.blocked = "mapping";
+            const earlier = result.fixed ?? result.mixedFixed;
+            if (earlier && (pos < (earlier.reply ?? earlier.end+1) || close < 0 ||
+                positions.get(history(index)) !== pos+1)) earlier.blocked = "mapping";
             continue;
         }
         segment.side = pos < b ? "before" : "after";
@@ -594,19 +617,23 @@ function locateEvents(d: Draft, wire: Wire[], open: number, end: number): EventC
         result.chars = segment.chars;
         result.tokens = segment.tokens;
         const gap = sent.slice(b+1,pos);
-        if (group.direct !== group.count) result.skip = "mixed";
-        else if (!d.pendingInput || index !== end+1+gap.length || gap.length % 2 ||
+        const mixed = group.direct !== group.count;
+        const eligibleMix = mixed && group.categories.filter(category => category === "moments").length === group.count - group.direct;
+        const badBoundary = !d.pendingInput || index !== end+1+gap.length || gap.length % 2 ||
             gap.some((g,i) => g.marker !== history(end+i+1) || g.role !== (i%2 ? "assistant" : "user") ||
                 !textAt(b+i+1) || (i%2 && !d.completeReplies?.has(end+i+1))) ||
-            wire[pos+1]?.role !== "user" || !textAt(pos+1)) result.skip = "boundary";
+            wire[pos+1]?.role !== "user" || !textAt(pos+1);
+        if (mixed) result.skip = "mixed";
+        else if (badBoundary) result.skip = "boundary";
         if (d.completeReplies?.has(index+1) && sent[pos+2]?.marker === history(index+1) &&
             positions.get(history(index+1)) === pos+2 && wire[pos+2]?.role === "assistant" && textAt(pos+2)) {
             result.candidate = pos+3;
             result.candidateKey = d.ids?.[index+1];
         }
-        if (!result.skip && !segments.some(s => s.reason) && d.ids && d.inputKeys) {
+        if (firstAfter && !badBoundary && (!mixed || eligibleMix) &&
+            !segments.some(s => s.reason) && d.ids && d.inputKeys) {
             const reply = result.candidate;
-            result.fixed = {
+            const candidate: Fixed = {
                 segment: segments.length, end: pos+1, reply,
                 source: fingerprint([d.ids.slice(0,index), [...d.events.values()].slice(0,segments.length).map(g => g.sources)]),
                 input: d.inputKeys[index], pair: reply ? fingerprint(d.ids.slice(index,index+2)) : undefined,
@@ -618,11 +645,14 @@ function locateEvents(d: Draft, wire: Wire[], open: number, end: number): EventC
                     : close === pos+2 && index === d.ids.length-1),
                 increment: reply ? wire.slice(b+1,reply).reduce((sum,v) => sum + estimateTokens(v.content as string),0) : undefined,
             };
+            if (invalidIdentity) candidate.blocked = "identity";
+            if (mixed) result.mixedFixed = candidate;
+            else result.fixed = candidate;
         }
     }
-    if (result.fixed && !d.rendered) result.fixed.blocked = "mapping";
-    if (result.fixed && d.rendered) {
-        const f = result.fixed;
+    const f = result.fixed ?? result.mixedFixed;
+    if (f && !d.rendered) f.blocked = "mapping";
+    if (f && d.rendered) {
         if (sent.slice(0,f.reply ?? f.end+1).some((m,i) =>
             d.rendered![i] !== renderingKey(m))) f.blocked = "plugin";
     }
@@ -660,7 +690,7 @@ export function verifyCoverage(c: EventCoverage, url: string, body: Record<strin
         body.model === "anthropic/claude-opus-5.5" && marks.length === 2 &&
         marks[0] === mark(c.a,c.aBlock) && marks[1] === mark(c.b) &&
         marks.every(m => !!m && typeof m === "object" && "type" in m && m.type === "ephemeral" && "ttl" in m && m.ttl === "1h");
-    const f = c.fixed;
+    const f = c.fixed ?? c.mixedFixed;
     c.verified = valid && (changed < 0 || changed >= (f?.reply ?? (f ? f.end+1 : c.b ?? 0)));
     for (const s of c.segments ?? []) {
         if (!s.message || s.side === "unknown" || expected?.messages[s.message-1] === actual.messages[s.message-1]) continue;

@@ -1,17 +1,20 @@
 const assert=require("node:assert/strict")
-const {run,base99,iso,turns,capture,ledger,exported,latest,tools,buildProviderRequest}=require("./check-ab-coverage.cjs")
-const {fetchLlmPayload}=require("../lib/llm-http.ts")
-const {estimateTokens}=require("../lib/token-counter.ts")
-const storage=require("../lib/moments-storage.ts")
+const root=process.cwd()
+const {run,base99,iso,turns,capture,ledger,exported,latest,tools,buildProviderRequest}=require(root+"/scripts/check-ab-coverage.cjs")
+const {fetchLlmPayload}=require(root+"/lib/llm-http.ts")
+const {estimateTokens}=require(root+"/lib/token-counter.ts")
+const storage=require(root+"/lib/moments-storage.ts")
 const realBodies=[]
 let response=()=>new Response('{"usage":{"prompt_tokens":60000,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":40075,"cache_write_tokens":0}}}')
 global.fetch=async (url,opts)=>{ realBodies.push(opts.body); return response() }
-async function transport(r) {
+async function transport(r, respond=response) {
     const {req,ticket}=r
     const done=[]
     const trace={id:ticket.round,whenFinished:cb=>done.push(cb),startStep:()=>({id:ticket.id,requestSource:ticket.source,
         markRequestBody(){},recordMemory(){},finish(){}})}
-    await fetchLlmPayload(req,{diagnosticSessionId:ticket.session,trace})
+    const previous=response
+    response=respond
+    try { await fetchLlmPayload(req,{diagnosticSessionId:ticket.session,trace}) } finally { response=previous }
     assert.equal(realBodies.at(-1),JSON.stringify(req.body))
     await new Promise(resolve=>setImmediate(resolve))
     done.forEach(cb=>cb())
@@ -224,4 +227,5 @@ assert.equal(ledger.getCacheDiagnostics().snapshots.length,0)
 assert.equal(latest().opportunity.action,"skip")
 console.log("PASS",realBodies.length,"intercepted requests, provenance, selected snapshots, moments, redaction")
 }
-check().catch(error=>{console.error(error);process.exitCode=1})
+if(require.main!==module) module.exports={transport,realBodies}
+else check().catch(error=>{console.error(error);process.exitCode=1})

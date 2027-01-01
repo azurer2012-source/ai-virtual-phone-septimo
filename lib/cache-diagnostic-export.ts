@@ -141,7 +141,7 @@ function exportCoverage(c: Coverage, id: string, snapshots: CacheSnapshot[]) {
         !s.trigger && s.history?.coverage?.verified && s.history.coverage.saved && !s.history.coverage.ambiguous &&
         s.history.coverage.skip !== "boundary" && s.history.coverage.skip !== "mixed" && !s.history.coverage.retry &&
         s.response?.outcome === "complete" && s.body && s.history.cycleId;
-    const current = snapshots.find(s => s.id === id && s.history?.coverage === c && eligible(s));
+    const current = snapshots.find(s => s.id === id && eligible(s));
     // previousRound comes from the last saved anchor of this exact scope and version.
     const previous = current && c.previousRound && snapshots.find(s => s.opusRound === c.previousRound &&
         s.sentOrder < current.sentOrder && s.session === current.session && s.endpoint === current.endpoint &&
@@ -156,6 +156,9 @@ function exportCoverage(c: Coverage, id: string, snapshots: CacheSnapshot[]) {
         const left = prefix(previous, field), right = prefix(current, field);
         if (left && right) return left === right;
     };
+    const snapshot = snapshots.find(s => s.id === id);
+    const predecessor = snapshot?.previousCycleRequest && snapshots.find(s => s.id === snapshot.previousCycleRequest);
+    const mixed = c.mixedFixed || (predecessor && predecessor.history?.coverage?.mixedFixed);
     return {
         segments: c.segments?.map(g => ({
             side: oneOf(g.side, ["before","after","unknown"]), form: oneOf(g.form, ["opening","single","mixed"]),
@@ -165,6 +168,7 @@ function exportCoverage(c: Coverage, id: string, snapshots: CacheSnapshot[]) {
             reason: oneOf(g.reason, ["mapping","content","opening","wire","window"]),
         })),
         verified: c.verified, opportunity: opportunity(id,snapshots),
+        mixedOpportunity: mixed ? { verified: c.verified, ...opportunity(id,snapshots,true) } : undefined,
         budget: num(c.budget), limit: num(c.limit), remaining: num(c.remaining),
         a: num(c.a), aBlock: num(c.aBlock), b: num(c.b), before: num(c.before), after: num(c.after),
         ambiguous: num(c.ambiguous), eventStart: num(c.start), eventEnd: num(c.end),
@@ -179,12 +183,14 @@ function exportCoverage(c: Coverage, id: string, snapshots: CacheSnapshot[]) {
 }
 
 // Reconstruct opportunities from the selected snapshots only. No durable C state.
-function opportunity(id: string, snapshots: CacheSnapshot[]) {
+function opportunity(id: string, snapshots: CacheSnapshot[], mixed = false) {
+    const candidate = (c?: Coverage) => mixed ? c?.mixedFixed : c?.fixed;
     const current = snapshots.find(s => s.id === id);
     const usable = (s: CacheSnapshot) => s.body && !s.bodyReleased && s.source?.mode === "offline" &&
         !s.trigger && s.response?.outcome === "complete" && s.history?.cycleId &&
         s.history.coverage?.verified && !s.history.coverage.retry;
-    if (!current || !usable(current)) return { action: "skip", reason: "evidence" };
+    if (!current || !usable(current)) return { action: "skip", reason:
+        mixed && current?.history?.coverage?.verified === false ? "wire" : "evidence" };
     const main = (s: CacheSnapshot) => usable(s) && s.source?.kind === "initial" && s.history?.coverage?.saved;
     const prefix = (s: CacheSnapshot, end: number) => {
         const { messages, ...params } = s.body!;
@@ -204,46 +210,58 @@ function opportunity(id: string, snapshots: CacheSnapshot[]) {
         let cursor = s;
         while (cursor.history?.coverage?.previousRound) {
             const prior = preceding(cursor, cursor.history.coverage.previousRound);
-            if (!prior || prior.history?.coverage?.skip !== "missing") return false;
+            if (!prior || prior.history?.coverage?.skip !== "missing" ||
+                prior.history.coverage.segments?.some(segment => segment.side !== "before")) return false;
             cursor = prior;
         }
         return cursor.history?.cycleId === cursor.opusRound &&
             (cursor.history?.state === "built" || cursor.history?.state === "rebuilt");
     };
     const assess = (s: CacheSnapshot): Record<string, unknown> => {
-        const c = s.history!.coverage!, f = c.fixed;
+        const c = s.history!.coverage!, f = candidate(c);
         const tool = s.source?.kind === "tool_result";
         if (!tool && (!main(s) || !c.savedPair)) return { action: "skip", reason: "unsaved" };
-        if (!tool && c.skip === "missing") {
+        if (!tool && (c.skip === "missing" || (mixed && !f))) {
             const prior = preceding(s, c.previousRound);
-            if (prior?.history?.coverage?.fixed) return { action: "exit", reason: "candidate_lost" };
+            if (candidate(prior?.history?.coverage)) return { action: "exit", reason: "candidate_lost" };
             return { action: "skip", reason: emptyUntil(s) ? "empty" : "chain" };
         }
         if (!f || f.blocked || c.guard) return { action: "skip", reason: c.guard ? "guard" :
-            f?.blocked === "plugin" ? "plugin" : c.skip === "mixed" ? "mixed" : "boundary" };
+            f?.blocked === "identity" ? "identity" : f?.blocked === "plugin" ? "plugin" : c.skip === "mixed" ? "mixed" : "boundary" };
+        const segment = c.segments?.[f.segment-1];
         const detail = { segment: f.segment, eventEnd: f.end, reply: f.reply,
+            ...(mixed && segment ? { direct: segment.direct, moments: segment.total - segment.direct, remaining: c.remaining } : {}),
             eventEstimatedTokens: c.segments?.[f.segment-1].tokens, incrementEstimatedTokens: f.increment };
         const round = tool ? s.opusRound : c.previousRound;
         const prior = preceding(s,round);
-        const old = prior?.history?.coverage, a = old?.fixed;
+        const old = prior?.history?.coverage, a = candidate(old);
         if (!tool && !f.reply && f.adjacent && c.savedPair)
             return emptyUntil(s) ? { ...detail, action: "observe" } : { ...detail, action: "skip", reason: "chain" };
         if (!prior || !old || !a) return { ...detail, action: "skip", reason: "missing_previous" };
+        if (f.end !== a.end || a.reply && f.reply !== a.reply) return { ...detail, action: "exit", reason: "position" };
         const intervalMs = Date.parse(s.time)-Date.parse(prior.time);
         const growth = c.size != null && old.size != null ? c.size-old.size : undefined;
         const sameSource = f.source === a.source;
-        const sameEvent = prefix(prior,a.end) === prefix(s,f.end);
+        const compare = (end: number) => {
+            const left = prefix(prior,end), right = prefix(s,end);
+            if (left !== undefined && right !== undefined) return left === right;
+        };
+        const sameEvent = compare(f.end);
         const sameInput = f.input === a.input;
         const sameReply = f.pair && (a.pair ?? old.savedPair) ? f.pair === (a.pair ?? old.savedPair) : undefined;
-        const samePrefix = a.reply && f.reply ? prefix(prior,a.reply) === prefix(s,f.reply) : undefined;
+        const samePrefix = a.reply && f.reply ? compare(f.reply) : undefined;
         const facts = { ...detail, previous: alias("request",prior.id), intervalMs, growth, sameSource, sameEvent,
             sameReply, sameInput, samePrefix, laterSegmentsOnly: samePrefix && sameSource && sameReply && sameInput &&
                 c.segments?.slice(f.segment).every(g => !!g.message && g.message > f.reply!) };
         const stop = (reason: string) => ({ ...facts, action: "exit", reason });
+        if (sameEvent === undefined || sameReply === undefined || (a.reply && samePrefix === undefined))
+            return { ...facts, action: "skip", reason: "evidence" };
         if (!sameSource || !sameReply || !sameInput) return stop("identity");
         if (!sameEvent || samePrefix === false) return stop("prefix");
         if (!(intervalMs >= 0 && intervalMs < 3600000)) return stop("interval");
         const previous = assess(prior).action;
+        if (mixed && previous === "skip") return { ...facts, action: "skip", reason: "chain" };
+        if (mixed && previous === "exit") return stop("closed");
         if (!a.reply) {
             if (tool || previous !== "observe" || !f.adjacent) return stop("sequence");
             if (!growth || growth < 0 || (c.remaining ?? -1) < 2*growth || (detail.eventEstimatedTokens ?? 0) < 4000)

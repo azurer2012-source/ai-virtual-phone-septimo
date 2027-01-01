@@ -175,7 +175,7 @@ export function CacheDiagnosticsPanel({ roundIds, roundOnly = false, focusReques
         const entries = groups.flatMap(group => group.entries);
         const sessions = new Set(entries.map(entry => entry.session).filter(Boolean));
         const unknown = entries.some(entry => !entry.session) ? "，另含未关联请求" : "";
-        return !entries.length || window.confirm("将清除本页所有会话的" + name + "，涉及 " + sessions.size +
+        return !entries.length || window.confirm("将清除此浏览器所有会话的" + name + "，涉及 " + sessions.size +
             " 个已知会话、共 " + groups.length + " 轮" + unknown + "。确认继续？");
     };
     const focusedInPrefix = !!focusRequestId && prefix.some(group => group.entries.some(item => item.id === focusRequestId));
@@ -215,16 +215,18 @@ export function CacheDiagnosticsPanel({ roundIds, roundOnly = false, focusReques
     }
     return <section ref={panel} className="space-y-3" aria-label="缓存与费用">
         {showPauseNotice && <HistoryPauseNotice />}
-        {focusRequestId && !focusedInOpus && !focusedInPrefix && <p role="status">该请求的缓存记录已过期或已清除。</p>}
+        {state.storageError && <p role="alert">本地诊断存储异常，记录可能未保存或未清除。刷新前请先导出。</p>}
+        {state.loading && <p role="status">正在读取本地缓存诊断…</p>}
+        {!state.loading && focusRequestId && !focusedInOpus && !focusedInPrefix && <p role="status">该请求的缓存记录已过期或已清除。</p>}
         <details open={focusedInOpus || undefined} className="chat-diagnostics-entry">
             <summary>Opus 缓存账单</summary>
-            <p>费用按标准价预估。自动保留最近 {OPUS_ROUND_LIMIT} 轮账单，刷新页面后清除。</p>
+            <p>费用按标准价预估。本地保留最近 {OPUS_ROUND_LIMIT} 轮账单，刷新后可查看。</p>
             <p>当前范围 {opus.length} 轮 · {viewRequests(opus)} 次请求</p>
             <div className="flex flex-wrap gap-2">
                 <button type="button" className="ui-btn" disabled={!opus.length} onClick={() => void save("opus")}>导出脱敏 JSON</button>
                 {!readOnly && <button type="button" className="ui-btn" disabled={!opus.length} onClick={() => {
                     if (confirmClear("账单", getOpusLedger())) clearOpusLedger();
-                }}>清除全页账单</button>}
+                }}>清除本地账单</button>}
             </div>
             {!opus.length && <p>当前范围没有 Opus 专项账单。</p>}
             {opus.some(group => group.entries.some(item => !item.policy?.history?.windowSummary)) &&
@@ -261,19 +263,19 @@ export function CacheDiagnosticsPanel({ roundIds, roundOnly = false, focusReques
                 <input type="checkbox" checked={state.enabled} onChange={event => {
                     if (event.target.checked || confirmClear("前缀样本", getCacheDiagnostics().groups)) setCacheDiagnostics(event.target.checked);
                 }} />
-                <span>临时采集前缀差异</span>
+                <span>采集前缀差异</span>
             </label>}
-            <p>仅在本地保留最近 {PREFIX_ROUND_LIMIT} 轮样本。关闭采集或清除样本将清空所有会话的前缀记录，不影响模型请求详情和底层调用日志。</p>
+            <p>此浏览器保留最近 {PREFIX_ROUND_LIMIT} 轮样本，包含请求正文。刷新后可继续对照。关闭采集或清除样本会清空所有会话的前缀记录，不影响账单和底层日志。</p>
             <p>当前范围 {prefix.filter(group => group.diagnosticRoundId).length} 轮 · {viewRequests(prefix)} 次请求
                 {prefix.some(group => !group.diagnosticRoundId) && "（含未关联样本）"}</p>
             <div className="flex flex-wrap gap-2">
                 <button type="button" className="ui-btn" disabled={!prefix.length} onClick={() => void save("prefix")}>导出脱敏 JSON</button>
                 {!readOnly && <button type="button" className="ui-btn" disabled={!prefix.length} onClick={() => {
                     if (confirmClear("前缀样本", getCacheDiagnostics().groups)) clearCacheDiagnostics();
-                }}>清除本页前缀样本</button>}
+                }}>清除本地前缀样本</button>}
             </div>
             {!prefix.length && (!state.enabled ? <p>采集已关闭。</p>
-                : !state.groups.length ? <p>本页尚未采到请求。发送消息后，请触发一次 AI 回复以生成新样本。</p>
+                : !state.groups.length ? <p>尚未采到请求。发送消息后，请触发一次 AI 回复以生成新样本。</p>
                 : onShowAll ? <div>
                     <p>已采到样本，当前「最近异常」筛选未显示这些记录。</p>
                     <button type="button" className="ui-btn" onClick={onShowAll}>查看全部记录</button>

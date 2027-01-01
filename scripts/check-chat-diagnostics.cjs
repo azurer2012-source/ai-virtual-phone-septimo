@@ -44,7 +44,62 @@ window.onerror = message => finish("FAIL " + message);
     }
     const { startImageDiagnostic, loadImageDiagnostics } = require("./image-diagnostics");
     const { startOutboxProactiveDiagnostic } = require("./proactive-diagnostics");
-    if (sessionStorage.getItem("check-after-reload")) {
+    const reloadPhase = sessionStorage.getItem("check-after-reload");
+    if (reloadPhase) {
+        const cache = require("./cache-diagnostics");
+        await cache.cacheDiagnosticsReady;
+        const restored = cache.getCacheDiagnostics();
+        check(!restored.storageError && !restored.loading, "cache storage failed");
+        if (reloadPhase === "restore") {
+            check(restored.groups.length === 20 && restored.snapshots.length === 40 &&
+                restored.groups[0].diagnosticRoundId === "reload-21" && !restored.groups.some(g => g.inFlight),
+                "prefix retention after reload "+[restored.groups.length,restored.snapshots.length,restored.groups[0]?.diagnosticRoundId]);
+            const ledger = cache.getOpusLedger();
+            check(ledger.length === 20 && ledger[0].total === 0.02 && !ledger.some(g=>g.inFlight),
+                "Opus retention after reload");
+            const previous = restored.groups[0].entries[0];
+            const wire = {providerKind:"openai-compatible",url:"https://sentinel-private-url.invalid/key",
+                messagesForLog:[],body:{...previous.body,messages:[{role:"user",content:"changed"}]}};
+            cache.captureCacheRequest(wire,previous.session,"fresh-id",previous.source);
+            const fresh = cache.getCacheDiagnostics().snapshots[0];
+            check(fresh.previousRequestId === previous.id && fresh.difference?.type === "text", "refresh broke first difference");
+            const exported = require("./cache-diagnostic-export").exportPrefixDiagnostics(restored.groups,"visible");
+            check(!JSON.stringify(exported).includes("sentinel-"),"restored export leaked private data");
+            // Two page instances share the database. Clear before the old page gets its storage event.
+            delete loaded["./cache-diagnostics"];
+            const peer = require("./cache-diagnostics");
+            await peer.cacheDiagnosticsReady;
+            peer.clearOpusLedger();
+            cache.recordOpus(ledger[0].entries[0], "complete", {prompt_tokens:100,completion_tokens:5});
+            await Promise.resolve();
+            check(!cache.getOpusLedger().length, "late response revived cleared ledger");
+            sessionStorage.setItem("check-after-reload","cleared-ledger");
+            location.reload();
+            return;
+        }
+        if (reloadPhase === "cleared-ledger") {
+            check(!cache.getOpusLedger().length && restored.snapshots[0].id==="fresh-id","independent ledger clear failed");
+            cache.startOpusCapture({id:"slow",round:"slow",status:"AB 1h"});
+            const traceModule=require("./chat-diagnostic-trace");
+            const shared=await traceModule.openDiagnosticDatabase();
+            await new Promise(resolve=>{shared.transaction("opusLedger").oncomplete=resolve});
+            traceModule.openDiagnosticDatabase=()=>new Promise(resolve=>setTimeout(()=>resolve(shared),2000));
+            delete loaded["./cache-diagnostics"];
+            const slow=require("./cache-diagnostics");
+            check(slow.getCacheDiagnostics().loading,"database was not delayed");
+            slow.setCacheDiagnostics(false);
+            slow.clearOpusLedger();
+            sessionStorage.setItem("check-after-reload","disabled");
+            location.reload();
+            return;
+        }
+        check(restored.enabled===(reloadPhase==="reopened") && !restored.groups.length && !cache.getOpusLedger().length,"disabled samples returned after reload");
+        if(reloadPhase==="disabled"){
+            cache.setCacheDiagnostics(true);
+            sessionStorage.setItem("check-after-reload","reopened");
+            location.reload();
+            return;
+        }
         const retryTasks = await require("./chat-diagnostic-trace").loadObRetryTasks();
         check(retryTasks.length===1 && retryTasks[0].state==="complete" && retryTasks[0].source.stepId==="ob-step",
             "OB retry lost its final result or source across refresh");
@@ -67,7 +122,258 @@ window.onerror = message => finish("FAIL " + message);
         const { imageDiagnosticWriteFailed } = require("./image-diagnostics");
         check(!imageDiagnosticWriteFailed(), "unexpected image diagnostic storage failure");
         const db = await require("./chat-diagnostic-trace").openDiagnosticDatabase();
+        // Independent module instances share IndexedDB without receiving storage events.
+        const readStore = async name => {
+            await Promise.resolve();
+            return new Promise((resolve,reject)=>{
+                const tx=db.transaction(name);
+                const rows=tx.objectStore(name).index("order").getAll();
+                tx.oncomplete=()=>resolve(rows.result.flatMap(r=>r.entries));
+                tx.onabort=()=>reject(tx.error);
+            });
+        };
+        const reloadCache = () => {
+            delete loaded["./cache-diagnostics"];
+            return require("./cache-diagnostics");
+        };
+        const wire={url:"https://test.invalid",body:{messages:[]},messagesForLog:[]};
+        const put=(page,id,extra={},defer=false)=>{
+            const ticket={id,round:id,status:"AB 1h",time:Date.now()};
+            const captured=page.captureCacheRequest({...wire,...extra},"shared",id,{kind:"initial"});
+            page.startOpusCapture(ticket);
+            const finish=()=>{ page.finishCacheRequest(id,"complete",200);page.recordOpus(ticket,"complete"); };
+            if(!defer)finish();
+            return {captured,finish};
+        };
+        cache.setCacheDiagnostics(true);
+        const counts=async()=>{
+            await Promise.resolve();
+            const tx=db.transaction(["cachePrefixes","opusLedger","cachePending"]);
+            const calls=["cachePrefixes","opusLedger","cachePending"].map(name=>tx.objectStore(name).count());
+            await new Promise((resolve,reject)=>{tx.oncomplete=resolve;tx.onabort=reject});
+            return calls.map(q=>q.result).join();
+        };
+        check(await counts()==="0,0,0","interrupted loading clear left stored rows");
+        for(const kind of ["prefix","opus"]){
+            const owner=reloadCache(), old=reloadCache();
+            await Promise.all([owner.cacheDiagnosticsReady,old.cacheDiagnosticsReady]);
+            const late=put(old,"old-"+kind,{},true);
+            check(await counts()==="1,1,0","missing old request");
+            const set=Storage.prototype.setItem;
+            try {
+                Storage.prototype.setItem=function(k,v){
+                    if(k==="float.cache."+kind+".cleared")throw Error("blocked clear signal");
+                    return set.call(this,k,v);
+                };
+                if(kind==="prefix")owner.clearCacheDiagnostics();else owner.clearOpusLedger();
+                check(owner.getCacheDiagnostics().storageError,"missing clear signal warning");
+            } finally {Storage.prototype.setItem=set}
+            const expected=kind==="prefix"?"0,1,0":"1,0,0";
+            check(await counts()===expected,"clear did not isolate "+kind);
+            late.finish();
+            check(await counts()===expected,"late response revived "+kind);
+            const next=reloadCache();
+            await next.cacheDiagnosticsReady;
+            put(next,"new-"+kind);
+            check(await counts()===(kind==="prefix"?"1,2,0":"2,1,0"),"cannot save after failed signal");
+            next.clearCacheDiagnostics();next.clearOpusLedger();
+            check(await counts()==="0,0,0","failed cleanup");
+        }
+        // The database remains available when the browser blocks both settings APIs.
+        for(const mode of ["prefix","opus","both","superseded","sameSignal"]){
+            const owner=reloadCache(), old=reloadCache(), other=reloadCache();
+            await Promise.all([owner.cacheDiagnosticsReady,old.cacheDiagnosticsReady,other.cacheDiagnosticsReady]);
+            const stale=put(old,"blocked-"+mode,{},true);
+            check(await counts()==="1,1,0","missing blocked fixture");
+            const get=Storage.prototype.getItem,set=Storage.prototype.setItem;
+            const both=mode!=="prefix" && mode!=="opus";
+            const blocked=key=>both || key==="float.cache."+mode+".cleared";
+            try {
+                Storage.prototype.getItem=function(k){
+                    if(blocked(k))throw new DOMException("blocked","SecurityError");
+                    return get.call(this,k);
+                };
+                Storage.prototype.setItem=function(k,v){
+                    if(blocked(k))throw new DOMException("blocked","SecurityError");
+                    return set.call(this,k,v);
+                };
+                if(mode!=="opus")owner.clearCacheDiagnostics();
+                if(mode!=="prefix")owner.clearOpusLedger();
+                check(await counts()===(both?"1,1,2":"1,1,1"),"clear intent not staged "+mode);
+                check(owner.getCacheDiagnostics().storageError,"missing blocked warning");
+            } finally {Storage.prototype.getItem=get;Storage.prototype.setItem=set}
+            const replaced=mode==="superseded" || mode==="sameSignal";
+            if(replaced){
+                try {
+                    if(mode==="sameSignal") Storage.prototype.setItem=function(){throw Error("blocked write")};
+                    other.clearCacheDiagnostics();other.clearOpusLedger();
+                    put(other,"replacement");
+                    check(await counts()==="1,1,0","new generation lost "+mode);
+                } finally {Storage.prototype.setItem=set}
+            }
+            const expected={prefix:"0,1,0",opus:"1,0,0",both:"0,0,0",superseded:"1,1,0",sameSignal:"1,1,0"}[mode];
+            for(let i=0;i<2;i++){
+                const page=reloadCache();
+                await page.cacheDiagnosticsReady;
+                check(await counts()===expected,"blocked replay "+mode+" "+i+" "+await counts());
+                check(!page.getCacheDiagnostics().storageError,"replay failed");
+                const ids=[...page.getCacheDiagnostics().snapshots,...page.getOpusLedger().flatMap(r=>r.entries)].map(r=>r.id);
+                if(replaced)check(ids.join()==="replacement,replacement","old clear erased replacement");
+                if(!i){stale.finish();await counts()}
+                else {page.clearCacheDiagnostics();page.clearOpusLedger();await counts()}
+            }
+        }
+        const failedStage=reloadCache();
+        await failedStage.cacheDiagnosticsReady;
+        put(failedStage,"pre-stage");
+        check(await counts()==="1,1,0","missing stage fixture");
+        const originalTransaction=db.transaction;
+        try {
+            db.transaction=function(...args){
+                const tx=originalTransaction.apply(this,args);
+                if(args[1]==="readwrite")tx.abort();
+                return tx;
+            };
+            failedStage.clearCacheDiagnostics();failedStage.clearOpusLedger();
+            check(await counts()==="1,1,0","failed staging test did not abort");
+        } finally { db.transaction=originalTransaction }
+        const afterStage=reloadCache();
+        await afterStage.cacheDiagnosticsReady;
+        check(await counts()==="0,0,0","unconfirmed clear signal ignored");
+        const interrupted=reloadCache();
+        await interrupted.cacheDiagnosticsReady;
+        put(interrupted,"pre-abort");
+        check(await counts()==="1,1,0","missing abort fixture");
+        const original=db.transaction;
+        let writes=0;
+        try {
+            db.transaction=function(...args){
+                const tx=original.apply(this,args);
+                if(args[1]==="readwrite" && ++writes===2)tx.abort();
+                return tx;
+            };
+            interrupted.clearCacheDiagnostics();interrupted.clearOpusLedger();
+            check(await counts()==="1,1,2","clear was not interrupted");
+        } finally {db.transaction=original}
+        check(interrupted.getCacheDiagnostics().storageError,"missing abort warning");
+        const recovered=reloadCache();
+        await recovered.cacheDiagnosticsReady;
+        check(!recovered.getCacheDiagnostics().groups.length && !recovered.getOpusLedger().length &&
+            await counts()==="0,0,0","aborted clear resurrected data");
+        put(recovered,"pre-clear");
+        await counts();
+        recovered.clearCacheDiagnostics();recovered.clearOpusLedger();
+        put(recovered,"after-clear");
+        check(await counts()==="1,1,0","clear dropped new generation");
+        for(const name of ["cachePrefixes","opusLedger"])check((await readStore(name))[0].id==="after-clear","wrong generation");
+        recovered.clearCacheDiagnostics();recovered.clearOpusLedger();
+        await counts();
+        const peer=reloadCache();
+        await peer.cacheDiagnosticsReady;
+        const late=put(peer,"before-off",{},true);
+        await readStore("cachePrefixes");
+        cache.setCacheDiagnostics(false);
+        check(!(await readStore("cachePrefixes")).length,"disable failed to clear");
+        check(!put(peer,"during-off",{body:{text:"sentinel-forbidden"}}).captured,"stale tab captured disabled text");
+        late.finish();
+        check(!(await readStore("cachePrefixes")).length && (await readStore("opusLedger")).length===2,"late response or disabled ledger");
+        cache.setCacheDiagnostics(true);
+        const restoredPeer=reloadCache();
+        await restoredPeer.cacheDiagnosticsReady;
+        check(!restoredPeer.getCacheDiagnostics().snapshots.length,"disabled text restored");
+        cache.clearOpusLedger();
+        await readStore("opusLedger");
+        for(let i=0;i<20;i++)put(cache,"a"+i);
+        await readStore("cachePrefixes");
+        for(let i=0;i<20;i++)put(peer,"b"+i);
+        const checkShared=async()=>{
+            for(const name of ["cachePrefixes","opusLedger"]){
+                const rows=await readStore(name);
+                check(rows.length===20 && rows.every((r,i)=>r.id==="b"+i),"shared limit "+name+" "+rows.length);
+            }
+        };
+        await checkShared();
+        cache.finishCacheRequest("a0","complete",200);
+        cache.recordOpus({id:"a0",round:"a0",status:"AB 1h"},"complete");
+        await checkShared();
+        cache.clearCacheDiagnostics();cache.clearOpusLedger();
+        await readStore("cachePrefixes");
+        for(const [page,id] of [[cache,"big1"],[peer,"big2"]]){
+            put(page,id,{body:{text:"x".repeat(4000000)}});
+            await readStore("cachePrefixes");
+        }
+        const bigRows=await readStore("cachePrefixes");
+        check(bigRows.length===2 && bigRows[0].bodyReleased && !bigRows[0].body && bigRows[1].body,"shared body budget");
+        cache.clearCacheDiagnostics();cache.clearOpusLedger();
+        await readStore("cachePrefixes");
+        const held=put(cache,"held",{},true);
+        await readStore("cachePrefixes");
+        for(let i=0;i<20;i++)put(peer,"live"+i);
+        await readStore("cachePrefixes");
+        check(cache.getCacheDiagnostics().groups.some(g=>g.inFlight),"lost live pending round");
+        held.finish();
+        for(const name of ["cachePrefixes","opusLedger"]){
+            const rows=await readStore(name);
+            check(rows.length===20 && !rows.some(r=>r.id==="held"),"pending response displaced newer round");
+        }
+        const getItem=Storage.prototype.getItem;
+        try {
+            Storage.prototype.getItem=function(key){
+                if(key==="float.cache.prefix.enabled")throw Error("blocked");
+                return getItem.call(this,key);
+            };
+            check(!peer.captureCacheRequest(wire,"shared","forbidden"),"capture despite unknown setting");
+            peer.clearCacheDiagnostics();
+            check(!(await readStore("cachePrefixes")).length,"clear blocked by unknown setting");
+        } finally { Storage.prototype.getItem=getItem; }
+        check(peer.captureCacheRequest(wire,"shared","queued"),"failed to queue before disable");
+        cache.setCacheDiagnostics(false);
+        await readStore("cachePrefixes");
+        cache.setCacheDiagnostics(true);
+        check(!(await readStore("cachePrefixes")).length,"disabled queued text persisted");
+        loaded["./history-window"].verifyCoverage=()=>{};
+        for(const mixed of [false,true]){
+            cache.clearCacheDiagnostics();cache.clearOpusLedger();
+            await readStore("cachePrefixes");
+            const policy={opusCachePolicy:{history:{cycleId:"cycle",coverage:mixed?{mixedFixed:{}}:{fixed:{}}}}};
+            const sourcePage=reloadCache();
+            await sourcePage.cacheDiagnosticsReady;
+            put(sourcePage,"first",policy);
+            sourcePage.captureCacheRequest({...wire,...policy},"shared","failed",{kind:"initial"});
+            sourcePage.finishCacheRequest("failed","error",429);
+            sourcePage.captureCacheRequest({...wire,...policy},"shared","tool",{kind:"tool_result"});
+            await readStore("cachePrefixes");
+            const early=reloadCache();
+            put(early,"next",policy);
+            put(early,"other",{opusCachePolicy:{history:{cycleId:"different",coverage:{}}}});
+            await early.cacheDiagnosticsReady;
+            const verify=page=>{
+                const items=page.getCacheDiagnostics().snapshots;
+                check(items.find(i=>i.id==="next")?.previousCycleRequest==="failed","early cycle link skipped failed main "+mixed+JSON.stringify(items.map(i=>[i.id,i.previousCycleRequest])));
+                check(!items.find(i=>i.id==="other")?.previousCycleRequest,"invented cycle evidence");
+            };
+            verify(early);
+            const again=reloadCache();
+            await again.cacheDiagnosticsReady;
+            verify(again);
+        }
+        cache.setCacheDiagnostics(false);cache.clearOpusLedger();
+        await readStore("cachePrefixes");
+        const queue=db.transaction("cachePending").objectStore("cachePending").count();
+        await new Promise((resolve,reject)=>{queue.onsuccess=resolve;queue.onerror=reject;});
+        check(queue.result===0,"temporary writes survived drain or clear");
         const transaction = db.transaction;
+        db.transaction = function (...args) {
+            const tx = transaction.apply(this, args);
+            if (args[1] === "readwrite") tx.abort();
+            return tx;
+        };
+        try {
+            cache.startOpusCapture({id:"storage-error",round:"blocked",time:Date.now(),status:"AB 1h"});
+            await Promise.resolve();
+            const snapshot=cache.getCacheDiagnostics();
+            check(snapshot.storageError && cache.getOpusLedger().length===1,"storage failure lost in-memory diagnostics or warning");
+        } finally { db.transaction = transaction; }
         db.transaction = function (...args) {
             const tx = transaction.apply(this, args);
             if (args[0] === "images" && args[1] === "readwrite") queueMicrotask(() => tx.abort());
@@ -506,7 +812,18 @@ window.onerror = message => finish("FAIL " + message);
     saveObRetryTask({...retryTask,state:"complete"});
     check((await loadObRetryTasks())[0]?.state==="complete","OB retry did not update in place");
     ${require("./check-moment-replies.cjs")(ts, root)}
-    sessionStorage.setItem("check-after-reload", "yes");
+    clearCacheDiagnostics();
+    clearOpusLedger();
+    // Separate the preceding clear from the normal writes immediately before reload.
+    const flushDb=await require("./chat-diagnostic-trace").openDiagnosticDatabase();
+    await new Promise(resolve=>{flushDb.transaction("cachePrefixes").oncomplete=resolve;});
+    for (let i=1; i<=21; i++) {
+        const trace = startChatDiagnostic("reload-"+i,"sentinel-private-session","online",[]);
+        billStep(trace,100+i,1);
+        billStep(trace,100+i,2);
+        trace.finish("complete");
+    }
+    sessionStorage.setItem("check-after-reload", "restore");
     location.reload();
 })().catch(error => finish("FAIL " + error.message));
 `;

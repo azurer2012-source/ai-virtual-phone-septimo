@@ -61,9 +61,16 @@ let database: Promise<IDBDatabase> | undefined;
 export function openDiagnosticDatabase() {
     if (database) return database;
     database = new Promise<IDBDatabase>((resolve, reject) => {
-        const request = indexedDB.open("float-chat-diagnostics-v1", 6);
+        const request = indexedDB.open("float-chat-diagnostics-v1", 9);
         request.onupgradeneeded = () => {
             const db = request.result;
+            if (!db.objectStoreNames.contains("cacheRevisions")) db.createObjectStore("cacheRevisions");
+            if (!db.objectStoreNames.contains("cachePending")) db.createObjectStore("cachePending");
+            for (const name of ["cachePrefixes", "opusLedger"]) {
+                if (!db.objectStoreNames.contains(name)) {
+                    db.createObjectStore(name, { keyPath: "round" }).createIndex("order", "order");
+                }
+            }
             if (!db.objectStoreNames.contains("backupTasks")) {
                 db.createObjectStore("backupTasks", { keyPath: "id" }).createIndex("at", "at");
             }
