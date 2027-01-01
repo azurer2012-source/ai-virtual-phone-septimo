@@ -307,36 +307,65 @@ export function formatCalendarScheduleItemForPrompt(item: Pick<CalendarScheduleI
   return `${item.startTime}-${item.endTime} @${item.location || "未定"} ${item.title}`;
 }
 
-/** Private chat reads a single snapshot, including the start of next week on Sundays. */
-export function privateChatSchedule(ownerId: string, now: Date) {
+/** Private chat reads a single snapshot. Only look across weeks for a referenced day. */
+export function privateChatSchedule(ownerId: string, now: Date, question = "") {
   const store = loadStore();
   const rules = store.routines?.filter(r => r.ownerId === ownerId) ?? [];
   const today = formatIsoDate(now);
   const minute = now.getHours() * 60 + now.getMinutes();
-  const last = getWeekDates(today)[6];
-  const weeks = new Set([getWeekStartIso(now), getWeekStartIso(parseIsoDate(last))]);
-  const items = [...weeks].flatMap(week =>
-    readWeek(store, "character", ownerId, week, rules)?.items ?? []);
-  const active = items.filter(item => item.date === today &&
-    timeToMinutes(item.startTime) <= minute && minute < timeToMinutes(item.endTime));
-  const future = items.filter(item => item.date <= last &&
-    (item.date > today || (item.date === today && timeToMinutes(item.startTime) > minute)));
+  const asked = question.slice(-600);
+  const day = asked.match(/前天|昨天|昨日|昨晚|昨早|明天|明早|明晚|后天/)?.[0];
+  const offset = day ? day === "前天" ? -2 : day.startsWith("昨") ? -1 : day === "后天" ? 2 : 1 : 0;
+  const target = new Date(now);
+  target.setDate(target.getDate() + offset);
+  const targetDate = formatIsoDate(target);
+  const thisWeek = getWeekStartIso(now);
+  const otherWeek = getWeekStartIso(target);
+  const items = readWeek(store, "character", ownerId, thisWeek, rules)?.items ?? [];
+  const daily = items.filter(i => i.date === today);
+  const active = daily.filter(i => timeToMinutes(i.startTime) <= minute && minute < timeToMinutes(i.endTime));
+  const past = daily.filter(i => timeToMinutes(i.endTime) <= minute).sort((a, b) => a.endTime.localeCompare(b.endTime));
+  const future = daily.filter(i => timeToMinutes(i.startTime) > minute);
+  const requested = offset ? (thisWeek === otherWeek ? items :
+    readWeek(store, "character", ownerId, otherWeek, rules)?.items ?? []).filter(i => i.date === targetDate) : [];
   const clean = (text: string, limit: number) => {
     const value = text.replace(/[\r\n<>]+/g, " ").trim();
     return value.length > limit ? value.slice(0, limit) + "…" : value;
   };
+  const period = (item: CalendarScheduleItem) => {
+    const hour = Math.floor(timeToMinutes(item.startTime) / 60);
+    return hour < 6 ? "凌晨" : hour < 9 ? "早上" : hour < 12 ? "上午" : hour < 14 ? "中午" :
+      hour < 18 ? "下午" : hour < 19 ? "傍晚" : "晚上";
+  };
   const describe = (item: CalendarScheduleItem) => {
     const place = item.location && item.location !== "无" ? " @" + clean(item.location, 32) : "";
-    return item.startTime + "–" + item.endTime + " " + clean(item.title, 64) + place;
+    return clean(item.title, 64) + place;
   };
-  const dated = (item: CalendarScheduleItem) => item.date + " " + item.weekday + " " + describe(item);
-  const important = future.slice(1).filter(i => i.source === "appointment" || i.source === "manual").slice(0, 2);
+  const wantsTime = /几点|什么时间|什么时候|具体时间|多久/.test(asked);
+  const plan = (item: CalendarScheduleItem) =>
+    ((wantsTime && item.date === targetDate) || (item.source === "appointment" && item.date >= today) ? item.startTime : period(item)) + " " + describe(item);
+  // Keep the last activity and favor earlier items named in the question over unrelated ones.
+  const relevant = (rows: CalendarScheduleItem[]) => {
+    if (rows.length <= 4) return rows;
+    const named = rows.filter(i => {
+      for (let j = 1; j < i.title.length; j++) {
+        if (asked.includes(i.title.slice(j - 1, j + 1))) return true;
+      }
+      return false;
+    });
+    const matches = rows.filter(i => asked.includes(period(i)));
+    const chosen = new Set([rows === past ? rows[rows.length - 1] : rows[0], ...named, ...matches, ...(rows === past ? rows.slice(-4).reverse() : rows)]);
+    const keep = [...chosen].slice(0, 4);
+    return rows.filter(i => keep.includes(i));
+  };
+  const next = !offset && wantsTime ? relevant(future) : future.filter(i => i.source === "appointment" || i === future[0]).slice(0, 3);
   return {
-    current: active.slice(0, 3).map(describe).join("；") || "无",
-    upcoming: [
-      future.length ? "下一项：" + dated(future[0]) : "未来七天内暂无后续安排",
-      ...important.map(item => "近期安排：" + dated(item)),
+    current: active.slice(0, 3).map(i => wantsTime && !offset ? i.startTime + "–" + i.endTime + " " + describe(i) : describe(i)).join("；") || "无",
+    background: [
+      ...(past.length ? ["今天早些时候原定：" + relevant(past).map(i => (wantsTime && !offset ? i.startTime : period(i)) + " " + describe(i)).join("；")] : []),
+      ...(requested.length ? [targetDate + " " + getWeekdayLabel(targetDate) + " 原定：" + relevant(requested).map(plan).join("；")] : []),
     ].join("\n"),
+    upcoming: next.map(plan).join("；"),
   };
 }
 

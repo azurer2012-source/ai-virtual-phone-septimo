@@ -2011,8 +2011,9 @@ export async function buildChatPromptMessages(
 
     const longTermMemories = memResults ? formatLongTermMemories(memResults) : "";
     const coreMemories = coreResults ? formatCoreMemories(coreResults) : "";
+    const latest = history.at(-1);
     const privateSchedule = resolvedAppId === "chat" && !session.isGroup && !promptProfile
-        ? privateChatSchedule(character.id, now) : undefined;
+        ? privateChatSchedule(character.id, now, latest?.role === "user" && !latest.isRetracted ? latest.content : "") : undefined;
     const scheduleSummary = privateSchedule ? undefined : buildCalendarScheduleMarker("character", character.id, getWeekStartIso(now));
     const currentSchedule = privateSchedule?.current ?? getCurrentCalendarScheduleForPrompt("character", character.id, now);
     const musicOnlineHint = isNeteaseConfigured() ? "- 你可以推荐任何歌曲，系统会在线搜索并播放。不局限于用户本地音乐库。\n" : "\n";

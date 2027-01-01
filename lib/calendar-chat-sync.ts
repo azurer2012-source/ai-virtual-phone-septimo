@@ -29,17 +29,34 @@ export function offlineLines(turns: ChatOfflineTurn[], count = 3): Line[] {
 const dateCue = /明[天早晚午日]|后天|今晚|今天|今早|下周|下星期|(?:周|星期|礼拜)[一二三四五六日天]|[零一二三四五六七八九十两\d]+[号日]/;
 const timeCue = /(?:[零二三四五六七八九十两\d][一二三四五六七八九]?点(?!儿|点)|(?<=[天日午晚夜里早])一点(?!儿|点)|\d{1,2}[:：]\d\d)/;
 const intentCue = /约好|约定|一起|见面|碰头|出发|等你|找你|来接|开会|共读|读[书诗]|看电影|上课|提醒我|记到日历|不见不散|(?<=[点半分\d])见/;
-const editSignal = /改约|改期|另约|取消|作废|不去了|不来了|改到|改在|挪到|挪至|调到|推迟|提前到|延期|延后/;
+const eventCue = /约会|约定|行程|日程|聚餐|会议|预约|活动|课程|晚餐|午餐|共读|读诗|见面|碰头|开会|看电影|上课|出发时间/;
+const eventBeforeMove = new RegExp("(?:" + eventCue.source + ")(?:的?(?:时间|地点))?$");
+const moveCue = /改到|改在|挪到|挪至|调到|提前到|推迟到?|延后到?|延期到?/;
 type Reason = { label: string; urgent: boolean };
 
-function candidate(recent: string, context: string): Reason | undefined {
-  const edit = recent.match(editSignal)?.[0];
-  if (edit === "取消" && /取消(?:订阅|关注|收藏|点赞|屏蔽|置顶|静音|下载|发送|订单)/.test(recent)) return;
-  if (edit && (/改约|改期|另约|不去了|不来了/.test(edit) ||
-      timeCue.test(context) || intentCue.test(context) ||
-      /约会|行程|日程|安排|计划|聚餐|会议|预约|活动|课程|晚餐|午餐|约了/.test(context))) {
-    return { label: "变更线索「" + edit + "」", urgent: true };
+// A time elsewhere in the dialogue must not turn moving a chair into a reschedule.
+function calendarEdit(text: string) {
+  for (const clause of text.split(/[，,。！？!?；;\n]/)) {
+    if (/不用改|无需改|不必改|不改期|不取消|不用取消|没有改期/.test(clause)) continue;
+    const direct = clause.match(/改约|改期|另约/)?.[0];
+    if (direct) return direct;
+    const cancel = clause.match(/取消|作废|不去了|不来了/)?.[0];
+    if (cancel && !/取消(?:订阅|关注|收藏|点赞|屏蔽|置顶|静音|下载|发送|订单)/.test(clause) &&
+        (eventCue.test(clause) || dateCue.test(clause) || timeCue.test(clause) || /行程|计划|安排/.test(clause))) return cancel;
+    const move = clause.match(moveCue);
+    if (!move) continue;
+    const before = clause.slice(0, move.index);
+    const after = clause.slice((move.index ?? 0) + move[0].length).trim();
+    if (after.search(dateCue) === 0 || after.search(timeCue) === 0 || /^一点(?:钟|半|整|见|吧|了|$)/.test(after) ||
+        /^(?:早上|上午|中午|下午|晚上|傍晚|下个月|下星期|周末|半小时|[零一二两三四五六七八九十\d]+(?:分钟|小时|天后))/.test(after) ||
+        (eventBeforeMove.test(before) && !/提前到/.test(move[0]))) return move[0];
   }
+}
+
+function candidate(recent: string, context: string): Reason | undefined {
+  const edit = calendarEdit(recent);
+  if (edit) return { label: "变更线索「" + edit + "」", urgent: true };
+  if (moveCue.test(recent) || /取消|不用改|无需改|照旧|提前(?:来|坐|抵达)|不改期|不必改/.test(recent)) return;
   const confirmed = /^(?:没问题|好[啊呀的]?|可以|那就这样|行[啊吧]?|准时|不见不散|说定了|就这么定)[。！!\s]*$/m.test(recent);
   // A short confirmation can refer to the immediately preceding proposal.
   const source = timeCue.test(recent) && intentCue.test(recent) ? recent :
@@ -62,7 +79,6 @@ function snapshot(owner: string, now: Date) {
 }
 
 const clock = (date: Date) => date.toTimeString().slice(0, 5);
-const editCue = /改|调到|挪|推迟|提前|延[后期]|换|取消|不[见去了来]|算了|另约|作废|下次再/;
 
 export async function syncCalendar(owner: string, read: Read, first: string,
   extract: (owner: string, data: string, task: CalendarTask) => Promise<string>, trigger: "online" | "offline" = "online", reason?: Reason) {
@@ -109,9 +125,9 @@ export async function syncCalendar(owner: string, read: Read, first: string,
       if (touched.has(target)) return;
       const old = items[target - 1];
       if (action === "add") {
-        if (target !== 0 || /取消|改约|改期|改到|推迟|延期|挪到/.test(changes.length > 1 ? quote : recent) ||
-            (editCue.test(recent) && items.some(i => i.title === title))) return;
-      } else if (!old || old.source === "manual" || !editCue.test(recent) ||
+        if (target !== 0 || calendarEdit(changes.length > 1 ? quote : recent) ||
+            (calendarEdit(recent) && items.some(i => i.title === title))) return;
+      } else if (!old || old.source === "manual" || !calendarEdit(recent) ||
         (old.date === today && old.endTime <= clock(current))) return;
 
       if (action === "cancel") {

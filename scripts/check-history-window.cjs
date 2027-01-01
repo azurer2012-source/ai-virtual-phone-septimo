@@ -62,16 +62,18 @@ function checkCalendarIsolation() {
             const scope = 'calendar-' + [offline, separateRuntimeContext, index].join('-');
             const send = (n, current, upcoming) => {
                 const x = make(scope, history(n), { offline, tools: offline ? undefined : tools,
-                    fields: { separateRuntimeContext, privateSchedule: { current, upcoming } } });
+                    fields: { separateRuntimeContext, privateSchedule: { current, background: "PAST_" + n, upcoming } } });
                 const req = x.send();
                 assert.equal(marks(req).length, 2, req.opusStatus);
                 assert.ok(!x.d.failed);
                 const messages = req.body.messages;
                 const tail = messages.at(-1).content;
+                assert.ok(tail.includes("PAST_" + n));
                 assert.ok(tail.includes(upcoming) && tail.includes(current));
                 assert.equal(tail.split(current).length, 2);
                 const end = messages.findLastIndex(m => Array.isArray(m.content) && m.content.some(p => p.cache_control));
                 const prefix = JSON.stringify([req.body.tools, req.body.reasoning, messages.slice(0, end + 1)]);
+                assert.ok(!prefix.includes("PAST_" + n));
                 assert.ok(!prefix.includes(current) && !prefix.includes(upcoming));
                 x.save();
                 return prefix;

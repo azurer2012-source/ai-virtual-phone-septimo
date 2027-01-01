@@ -58,7 +58,7 @@ export interface AssemblerInput {
     nativeToolHistory?: boolean;
     initialStateValues?: StateValue[];
     separateRuntimeContext?: boolean;
-    privateSchedule?: { current: string; upcoming: string };
+    privateSchedule?: { current: string; background?: string; upcoming: string };
     runtimeTimeEnabled?: boolean;
     followUpCount?: number;
     followUpDelay?: number;

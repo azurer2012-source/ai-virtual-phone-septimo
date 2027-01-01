@@ -92,8 +92,8 @@ assert.equal(read("2027-01-10").length, 0);
 assert.deepEqual(JSON.parse(raw).plans.find(p => p.ownerType === "user"), legacy[1]);
 // Sunday → Monday, including a late appointment after ordinary activities.
 const when = new Date("2027-01-10T15:00");
-const summary = () => s.privateChatSchedule("actor", when);
-assert.deepEqual(summary(), { current: "无", upcoming: "未来七天内暂无后续安排" });
+const summary = question => s.privateChatSchedule("actor", when, question);
+assert.deepEqual(summary(), { current: "无", background: "", upcoming: "" });
 function add(date, title, source, startTime = "15:00", endTime = "16:00") {
   s.upsertCalendarScheduleItem(...owner, week(date), { date, title, source, location: "无", startTime, endTime });
 }
@@ -104,19 +104,30 @@ add("2027-01-12", "普通事务", "generated");
 add("2027-01-13", "旧约定", "appointment");
 add("2027-01-16", "周末读诗", "manual");
 add("2027-01-17", "窗口之外", "appointment");
+add("2027-01-10", "散步", "generated", "18:00", "19:00");
+add("2027-01-10", "凉亭共读", "appointment", "21:30", "22:30");
+add("2027-01-10", "修理旧相机", "generated", "14:00", "14:45");
+for(let hour=8;hour<13;hour++) add("2027-01-10","上午事项"+hour,"generated",String(hour).padStart(2,"0")+":00",String(hour).padStart(2,"0")+":30");
 const before = raw;
 assert.match(summary().current, /当前活动/);
 assert.doesNotMatch(summary().current, /已结束/);
-assert.match(summary().upcoming, /2027-01-11 周一.*下一项[\s\S]*旧约定[\s\S]*周末读诗/);
+assert.match(summary().background,/下午 修理旧相机/);
+assert.ok(!summary().background.includes("上午事项8"));
+assert.match(summary().upcoming,/傍晚 散步.*21:30 凉亭共读/);
+assert.doesNotMatch(JSON.stringify(summary()),/18:00|下一项|旧约定|周末读诗/);
+assert.match(summary("明天几点有安排").background,/2027-01-11 周一.*15:00 下一项/);
+assert.match(s.privateChatSchedule("actor",new Date("2027-01-11T10:00"),"昨天相机修得怎么样").background,/2027-01-10.*修理旧相机/);
+assert.doesNotMatch(s.privateChatSchedule("actor",new Date("2027-01-11T10:00")).background,/修理旧相机/);
 assert.doesNotMatch(summary().upcoming, /普通事务|窗口之外/);
 assert.equal(s.privateChatSchedule("other", when).current, "无");
 assert.equal(raw, before);
 const event = read("2027-01-13")[0];
 s.upsertCalendarScheduleItem(...owner, week(event.date), { ...event, title: "改约后", date: "2027-01-14", weekday: undefined });
-assert.match(summary().upcoming, /2027-01-14 周四.*改约后/);
-assert.doesNotMatch(summary().upcoming, /旧约定/);
+const thursday = () => s.privateChatSchedule("actor", new Date("2027-01-14T09:00"));
+assert.match(thursday().upcoming, /改约后/);
+assert.doesNotMatch(thursday().upcoming, /旧约定/);
 s.deleteCalendarScheduleItem(...owner, week(event.date), event.id);
-assert.doesNotMatch(summary().upcoming, /改约后/);
+assert.doesNotMatch(thursday().upcoming, /改约后/);
 console.log("PASS calendar recurrence, isolation, legacy, history, cross-week edit, cancellation, generation and prompts");
 
 async function chatChanges() {
@@ -234,6 +245,9 @@ async function chatChanges() {
     assert.match(reason,/七点.*读诗|七点.*一起/);
     assert.equal(read("2026-12-26")[0].source,"appointment");
     for (const text of ["今天我会早点睡","今晚一起读诗吧","我记得你今天说过这句话","今天准备做什么呀","一切照旧","取消订阅"]) enqueue(text,"嗯。");
+    enqueue("把椅子挪到窗边","今晚九点一起看书，椅子放好了。","offline:test");
+    enqueue("今晚九点共读用的椅子挪到窗边","好。","offline:test");
+    enqueue("我们提前到凉亭了","九点半一起共读，表不用改。","offline:test");
     assert.equal(timers.size,0);
     enqueue("周日晚上九点一起读诗吧","周日九点见");
     for(let i=0;i<15;i++) enqueue("普通闲聊","嗯。");
@@ -268,10 +282,14 @@ async function chatChanges() {
     assert.equal(requests,5);
     await tick(minute);
     assert.equal(requests,6);
+    enqueue("把共读挪到周四九点","好，周四见","offline:test");
+    await tick(15000);
+    assert.equal(requests,7);
+    assert.match(reason,/挪到/);
     enqueue("读诗改到周四","改到周四九点");
     turns.pop();
     await tick(15000);
-    assert.equal(requests,6);
+    assert.equal(requests,7);
     enqueue("明天晚上八点见","不见不散");
     assert.equal(timers.size,1);
     require("../lib/calendar-chat-sync").clearCalendarSync("actor");
@@ -279,7 +297,7 @@ async function chatChanges() {
     enqueue("周四十点一起开会","好");
     config = "{}";
     await tick(125*minute);
-    assert.equal(requests,6);
+    assert.equal(requests,7);
   } finally { Object.assign(global,original); delete Date.now; }
   await weekly();
   console.log("PASS chat opt-in, filtering, add, duplicate, cross-week move, cancel, weekly refresh, single occurrence, manual and concurrent edits, 5-minute batching, multiple appointments, shared 30/60/120-minute cooldown, urgent changes, retraction, reasons, API binding and disable");
