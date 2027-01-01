@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { ArrowLeft, ArrowRight, RotateCw, AlertCircle } from "lucide-react";
+import { ArrowLeft, ArrowDown, RotateCw, AlertCircle } from "lucide-react";
 import { useAccount } from "@/lib/account-context";
 import { isCloudBackupConfigured, loadCloudBackupConfig, type CloudBackupConfig } from "@/lib/cloud-backup/config";
 import { completeRestore, createRestoreRestart, restartAction, restoreSummary, type takeRestore } from "@/lib/cloud-backup/restart";
@@ -20,7 +20,6 @@ type Props = {
 export function SplashEntry({ standaloneLaunch, restart, ready, exiting, onEnter }: Props) {
   const { account } = useAccount();
   const [config, setConfig] = useState<CloudBackupConfig>();
-  const [manual, setManual] = useState(false);
   const [open, setOpen] = useState(false);
   const checked = useRef(false);
   const busy = useRef(false);
@@ -29,7 +28,6 @@ export function SplashEntry({ standaloneLaunch, restart, ready, exiting, onEnter
     if (!ready || checked.current) return;
     checked.current = true;
     const action = restartAction(restart, account.id);
-    if (action === "hint") setManual(true);
     if (action === "enter") onEnter?.();
     const saved = loadCloudBackupConfig();
     if (isCloudBackupConfigured(saved)) setConfig(saved);
@@ -48,7 +46,6 @@ export function SplashEntry({ standaloneLaunch, restart, ready, exiting, onEnter
         trigger.current = document.querySelector(".splash-phone-screen .fs-splash-enter");
         setOpen(true);
       } : undefined} />
-    {manual && <p className="fs-restore-hint">已恢复，点箭头进入即可</p>}
     {open && config && <RestoreDialog standaloneLaunch={standaloneLaunch} config={config} account={account.id} close={() => {
       busy.current = false;
       setOpen(false);
@@ -214,7 +211,7 @@ function RestoreDialog({ standaloneLaunch, config, account, close }: { standalon
                 error ? <AlertCircle size={18} aria-hidden="true" /> :
                 <button type="button" disabled={writing} onClick={() => restore(item)}
                   aria-label={`${item.quarantine ? "复核" : "恢复并进入"} ${time(item)}`}>
-                  <ArrowRight size={22} strokeWidth={1.5} />
+                  <ArrowDown size={22} strokeWidth={1.5} />
                 </button>}
             </div>
             {review === item && <div className="fs-restore-review">
@@ -231,15 +228,14 @@ function RestoreDialog({ standaloneLaunch, config, account, close }: { standalon
       </>}
       {writing && <p>请保持页面打开，等待恢复完成</p>}
     </>}
-    {phase !== "choose" && !writing && <div className="fs-restore-card" role="status">
+    {phase !== "choose" && !writing && <div className="fs-restore-card" data-complete={success} role="status">
       {phase === "loading" ? "正在读取备份列表…" : <span style={{ whiteSpace: "pre-line" }}>{message}</span>}
-      {phase === "restart" && <p>
-        {!success && <>部分数据可能已写入，{standaloneLaunch ? "请从后台划掉应用再打开" : "请先重启回开屏"}<br /></>}
+      {phase === "restart" && !success && <p>
+        部分数据可能已写入，{standaloneLaunch ? "请从后台划掉应用再打开" : "请先重启回开屏"}<br />
         {reconnect && "重启后点箭头进入，在设置 → 数据管理 → 云端备份与恢复中重新连接"}
-        {!success && !reconnect && "请勿继续使用旧页面"}
-        {success && (standaloneLaunch ? "请从后台划掉应用再打开，点箭头进入，无需重复恢复" :
-          "若未自动进入，请重启页面后点箭头，无需再次恢复")}
+        {!reconnect && "请勿继续使用旧页面"}
       </p>}
+      {success && !standaloneLaunch && <p>若未自动进入，请重启页面后点箭头，无需再次恢复</p>}
     </div>}
     {canClose && <footer>
       <button type="button" aria-label="返回开屏" onClick={() => { if (!locked.current) close(); }}><ArrowLeft /></button>

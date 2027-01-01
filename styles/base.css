@@ -474,7 +474,7 @@ a {
   text-shadow: none;
   font-variant-numeric: tabular-nums;
 }
-.splash-phone-screen:has(.fs-restore[open]) :is(.fs-splash-title-wrap, .fs-splash-enter, .fs-restore-hint) {
+.splash-phone-screen:has(.fs-restore[open]) :is(.fs-splash-title-wrap, .fs-splash-enter) {
   visibility: hidden;
 }
 /* Reserve the two-line note and footer so the ring replaces the tapped arrow in place. */
@@ -514,13 +514,21 @@ a {
 }
 .fs-restore button:enabled { cursor: pointer; }
 .fs-restore button:focus-visible { outline: 2px solid currentColor; }
-.fs-restore button:active:enabled { background: #ffffff20; }
+.fs-restore button:not(.fs-restore-reload):active:enabled { background: #ffffff20; }
 .fs-restore-ring { position: relative; font-size: 11.5px; }
 .fs-restore-ring svg { position: absolute; inset: 0; width: 100%; height: 100%; }
 .fs-restore-review { font-size: 12px; margin-top: 10px; border-top: 1px solid #ffffff40; padding-top: 10px; }
-.fs-restore-review button, .fs-restore .fs-restore-reload { padding: 0 18px; background: #ffffff21; margin: 12px auto 0; }
+.fs-restore-card[data-complete="true"] { text-align: center; }
+.fs-restore .fs-restore-reload {
+  margin: 26px auto 0;
+  padding: 0 12px;
+  border-radius: 0;
+  text-decoration: underline;
+  text-underline-offset: .28em;
+  text-decoration-thickness: 1px;
+}
+.fs-restore-review button { padding: 0 18px; background: #ffffff21; margin: 12px auto 0; }
 .fs-restore footer { display: flex; justify-content: center; gap: 16px; margin-top: 7px; }
 .fs-restore footer button { opacity: .75; }
 .fs-restore footer svg { width: 18px; height: 18px; stroke-width: 1.6; }
 .fs-restore footer button:disabled { opacity: .3; }
-.fs-restore-hint { position: absolute; bottom: 20%; left: 50%; transform: translateX(-50%); z-index: 5; background: #faf9f4ed; color: #384052; border-radius: 22px; padding: 8px 14px; white-space: nowrap; }
