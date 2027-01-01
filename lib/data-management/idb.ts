@@ -535,6 +535,7 @@ export async function importSource(
     for (const record of payload.records) {
       // 单条失败（配额满、单条数据损坏）只损失这一条，剩下的照常导入。
       try {
+        if (record.key === "float.offline.fixedC.v1") { result.skipped += 1; continue; }
         const exists = window.localStorage.getItem(record.key) !== null;
         if (exists && !overwrite) {
           result.skipped += 1;

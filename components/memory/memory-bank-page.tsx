@@ -2,6 +2,7 @@
 
 import { HistoryPauseNotice } from "@/components/chat/history-pause-notice";
 import { obReviews } from "@/lib/ob-write-guard";
+import { invalidateFixedC, fixedCEpoch, fixedCSetting, setFixedC } from "@/lib/fixed-c";
 import { Component, useState, useEffect, useCallback, useRef, useLayoutEffect, type CSSProperties, type ReactNode } from "react";
 import { RefreshCw, Trash2, Zap, Clock, Users, Archive, AlertCircle, Search, Brain, FileText, MoreHorizontal, Plus, Edit3, X, Check, ChevronRight, Filter, type LucideIcon } from "lucide-react";
 import { ConfirmDialog } from "@/components/ui/modal";
@@ -287,13 +288,28 @@ function ObReviewList({ characters }: { characters: CharacterMemoryInfo[] }) {
 }
 
 function HistoryOptions({ config, save }: { config: MemoryConfig; save: (c: MemoryConfig) => void }) {
+    const [trial,setTrial] = useState(() => !!fixedCEpoch());
+    const [trialError,setTrialError] = useState(false);
+    useEffect(() => {
+        const sync = (e: StorageEvent) => { if (!e.key || e.key === fixedCSetting) setTrial(!!fixedCEpoch()); };
+        window.addEventListener("storage",sync);
+        return () => window.removeEventListener("storage",sync);
+    }, []);
+    const changeTrial = (value: boolean) => {
+        try {
+            setFixedC(value);
+            const enabled = !!fixedCEpoch();
+            setTrial(enabled);
+            setTrialError(enabled !== value);
+        } catch { setTrialError(true); }
+    };
     return <div className="menu-group">
         <details className="group">
             <summary className="menu-item list-none [&::-webkit-details-marker]:hidden">
                 <MemorySettingsIcon icon={Zap} color={BINDING_ACCENTS.voice} />
                 <span className="menu-label-group">
                     <span className="menu-label">历史缓存优化</span>
-                    <span className="menu-desc">Claude B {config.historyCache ? "已开启" : "已关闭"} · Argon {config.argonHistoryWindow ? "已开启" : "已关闭"} · 诊断{config.historyObserve ? "已开启" : "已关闭"}</span>
+                    <span className="menu-desc">Claude B {config.historyCache ? "已开启" : "已关闭"}{trial && " · 线下 C 试用开启"} · Argon {config.argonHistoryWindow ? "已开启" : "已关闭"} · 诊断{config.historyObserve ? "已开启" : "已关闭"}</span>
                 </span>
                 <ChevronRight size={18} className="menu-right shrink-0 transition-transform group-open:rotate-90" />
             </summary>
@@ -303,7 +319,19 @@ function HistoryOptions({ config, save }: { config: MemoryConfig; save: (c: Memo
                     <span className="menu-label">Claude 历史缓存 B</span>
                     <span className="menu-desc">（仅在 OpenRouter 固定 Anthropic 官渠的 Opus 5.5 私聊中生效）需开启 1 小时固定缓存。首次建立和重建历史缓存 B 会产生写入费。</span>
                 </span>
-                <Toggle checked={!!config.historyCache} onChange={historyCache => save({ ...config, historyCache })} />
+                <Toggle checked={!!config.historyCache} onChange={historyCache => {
+                    if (!historyCache) invalidateFixedC();
+                    save({ ...config, historyCache });
+                }} />
+            </label>
+            <label className="menu-item">
+                <MemorySettingsIcon icon={Archive} color={BINDING_ACCENTS.memory} />
+                <span className="menu-label-group">
+                    <span className="menu-label">线下固定 C（试用）</span>
+                    <span className="menu-desc">仅本机。需开启 Claude B，从新缓存周期生效。短聊可能增加写入费，关闭后下次发送即停用。</span>
+                    {trialError && <span role="alert" className="menu-desc">无法保存，请检查浏览器存储权限。</span>}
+                </span>
+                <Toggle checked={trial} onChange={changeTrial} />
             </label>
             <label className="menu-item">
                 <MemorySettingsIcon icon={Zap} color={BINDING_ACCENTS.voice} />

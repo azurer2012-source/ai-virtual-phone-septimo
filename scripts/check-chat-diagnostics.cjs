@@ -14,7 +14,7 @@ const root = path.resolve(__dirname, "..");
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "float-diagnostics-test-"));
 const page = path.join(scratch, "index.html");
 const modules = {};
-for (const name of ["backup-diagnostics", "download-utils", "pwa-display-mode", "chat-diagnostic-trace", "diagnostic-issues", "diagnostic-round-buffer", "cache-diagnostics", "cache-diagnostic-export", "debug-store", "llm-http", "image-diagnostics", "chat-reply-error", "proactive-diagnostics", "memory-service", "memory-diagnostics", "memory-injector"]) {
+for (const name of ["backup-diagnostics", "download-utils", "pwa-display-mode", "chat-diagnostic-trace", "diagnostic-issues", "diagnostic-round-buffer", "cache-diagnostics", "cache-diagnostic-export", "debug-store", "fixed-c", "llm-http", "image-diagnostics", "chat-reply-error", "proactive-diagnostics", "memory-service", "memory-diagnostics", "memory-injector"]) {
     modules["./" + name] = ts.transpileModule(fs.readFileSync(path.join(root, "lib", name + ".ts"), "utf8"), {
         compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
     }).outputText;

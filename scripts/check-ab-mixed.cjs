@@ -92,7 +92,8 @@ async function main(){
     await negatives()
     console.log("PASS mixed",realBodies.length)
 }
-main().catch(e=>{console.error(e);process.exitCode=1})
+module.exports={sample,continuation,reply,post,comments}
+if(require.main===module) main().catch(e=>{console.error(e);process.exitCode=1})
 async function negatives(){
     const ok=f=>["observe","first","reuse"].includes(f?.action)
     const skip=c=>assert(!ok(c?.mixedOpportunity)&&!ok(c?.opportunity),"unexpected opportunity "+JSON.stringify(c?.mixedOpportunity))

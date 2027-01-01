@@ -1129,6 +1129,7 @@ export function prepareShortTermContext(
             entryMeta.set(e.id, { entry: e, sourceTag: r.tag });
             pool.push({ kind: "entry", timestamp: e.timestamp, tokens: estimateTokens(e.content) + 4, entryId: e.id, sourceTag: r.tag, length:e.content.length,
                 category: e.readingDiscussion ? "reading" : e.sourceDetail === "chat_offline" ? "offline" :
+                    e.sourceApp === "story" && e.sourceDetail === "story" ? "story" :
                     e.sourceDetail === "group" ? "group" : r.tag === "recent_moments" ? "moments" : "other",
                 eventText: e.content, direct: e.sourceApp === "chat" && e.sourceDetail === "direct" && !e.readingDiscussion });
         }

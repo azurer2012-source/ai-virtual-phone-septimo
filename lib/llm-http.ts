@@ -7,6 +7,8 @@ import { summarizeUsage, type ChatDiagnosticTrace, type DiagnosticStepHandle } f
 
 import { recordOpus, captureCacheRequest, captureCacheResponse, finishCacheRequest, hasCacheRequestBody, startOpusCapture, type OpusTicket } from "./cache-diagnostics";
 import { associateSentRequest, LATEST_REQUEST_BODY_LIMIT } from "./debug-store";
+import { trialDraft } from "./history-window";
+import { failTrial, fixedCEpoch, noteTrialTools, prepareFixedC } from "./fixed-c";
 import type { LlmRequestPayload } from "./llm-provider-adapter";
 
 export type FetchLlmPayloadOptions = {
@@ -14,24 +16,38 @@ export type FetchLlmPayloadOptions = {
     diagnosticSessionId?: string;
     trace?: ChatDiagnosticTrace;
     promptSnapshotId?: string;
+    onSerialized?: (request: LlmRequestPayload, chars: number) => void;
 };
 
 const requestSteps = new WeakMap<Response, DiagnosticStepHandle>();
 export const diagnosticRequestId = (response: Response) => requestSteps.get(response)?.id;
 export const markDiagnosticResponseCaptured = (response: Response) => requestSteps.get(response)?.markResponseCaptured();
 
-export function fetchLlmPayload(
+export async function fetchLlmPayload(
     payload: LlmRequestPayload,
     options: FetchLlmPayloadOptions = {},
 ): Promise<Response> {
-    const bodyText = JSON.stringify(payload.body);
+    let bodyText = JSON.stringify(payload.body);
     const step = options.trace?.startStep("request", payload.opusStatus);
     const context = {
         trace: options.trace, requestNumber: step?.requestNumber, toolStepIds: step?.toolStepIds,
         trigger: options.trace?.proactiveKind,
     };
+    const draft = trialDraft?.(payload.body);
+    try { if (draft) noteTrialTools(draft,payload.body); } catch { /* optional */ }
+    const epoch = draft && fixedCEpoch();
+    const requestId = step?.id ?? (epoch ? crypto.randomUUID() : undefined);
+    if (draft && epoch && requestId && !context.trigger && (!step?.requestSource ||
+        (step.requestSource.mode === "offline" && step.requestSource.kind === (payload.opusContinuation ? "tool_result" : "initial")))) {
+        const packet = await prepareFixedC(payload,draft,bodyText,requestId,epoch,options.signal);
+        if (packet) {
+            payload = { ...payload, body: packet.body };
+            bodyText = packet.text;
+        }
+    }
+    try { options.onSerialized?.(payload,bodyText.length); } catch { /* optional */ }
     let diagnosticId: string | undefined;
-    try { diagnosticId = captureCacheRequest(payload, options.diagnosticSessionId, step?.id, step?.requestSource, { ...context, bodyText }); } catch { /* Diagnostics must never interrupt a request. */ }
+    try { diagnosticId = captureCacheRequest(payload, options.diagnosticSessionId, requestId, step?.requestSource, { ...context, bodyText }); } catch { /* Diagnostics must never interrupt a request. */ }
     if (step) {
         try {
             associateSentRequest(step.id, bodyText, options.promptSnapshotId);
@@ -40,7 +56,7 @@ export function fetchLlmPayload(
     }
     const ticket: OpusTicket | undefined = payload.opusRound && payload.opusStatus
         ? { round: payload.opusRound, status: payload.opusStatus, continuation: payload.opusContinuation,
-            time: Date.now(), id: step?.id ?? diagnosticId ?? crypto.randomUUID(), session: options.diagnosticSessionId,
+            time: Date.now(), id: requestId ?? diagnosticId ?? crypto.randomUUID(), session: options.diagnosticSessionId,
             source: step?.requestSource, policy: payload.opusCachePolicy, trigger: context.trigger,
             requestNumber: context.requestNumber, toolStepIds: context.toolStepIds,
             modelName: typeof payload.body.model === "string" ? payload.body.model : undefined }
@@ -51,6 +67,7 @@ export function fetchLlmPayload(
     const observe = (pending: Promise<Response>): Promise<Response> => {
         try { step?.recordMemory(payload.body, !options.signal?.aborted); } catch { /* Optional diagnostic. */ }
         return pending.then(response => {
+            if (!response.ok && !payload.opusContinuation) failTrial(payload.opusCachePolicy?.history?.coverage);
             if (step) requestSteps.set(response, step);
             if (diagnosticId || ticket || step) {
                 try { void captureCacheResponse(diagnosticId || "", response.clone(), ticket,
@@ -59,6 +76,7 @@ export function fetchLlmPayload(
             }
             return response;
         }, error => {
+            if (!payload.opusContinuation) failTrial(payload.opusCachePolicy?.history?.coverage);
             step?.finish(options.signal?.aborted ? "cancelled" : "network_error");
             if (ticket) recordOpus(ticket, options.signal?.aborted ? "aborted" : "network_error");
             if (diagnosticId) finishCacheRequest(diagnosticId, options.signal?.aborted ? "aborted" : "network_error");

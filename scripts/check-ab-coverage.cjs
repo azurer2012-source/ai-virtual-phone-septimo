@@ -42,6 +42,7 @@ function run(scope,n,o={}){
     budget=o.budget??9000
     const offline=o.mode!=="线上"
     const d=beginWindow(job,[scope,o.actor??"c",offline],o.version??1,o.mode??"线下",budget,o.growth??6000,!o.disabled,true,round)
+    if(o.trial) d.ordinaryOffline=true
     const history=buildOfflinePromptHistory(session,o.turns??turns.slice(0,n),"question-"+n)
     o.history?.(history)
     const prepare=draft=>prepareShortTermContext("c","chat",{draft,history,userName:"Reader",offlineMode:offline,

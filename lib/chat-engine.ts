@@ -56,7 +56,7 @@ import {
     type LlmToolCallDelta,
     type LlmToolDefinition,
 } from "./llm-provider-adapter";
-import { setDebugPromptSnapshot, type DebugPromptSnapshot } from "./debug-store";
+import { getDebugPromptSnapshot, setDebugPromptSnapshot, type DebugPromptSnapshot } from "./debug-store";
 import { extractFinishReason } from "./api-helpers";
 import type { ChatDiagnosticTrace } from "./chat-diagnostic-trace";
 import { diagnosticRequestId, fetchLlmPayload, markDiagnosticResponseCaptured } from "./llm-http";
@@ -353,6 +353,7 @@ export type DebugPromptRequestOptions = {
 
 import { proactiveApi } from "./proactive-api";
 import { privateMomentSnapshot } from "./moments-storage";
+import { invalidateFixedC, noteOfflineObResult } from "./fixed-c";
 import { beginWindow, rememberRendering, renderingKey, type WindowJob } from "./history-window";
 import { beginArgonWindow, describeArgonWindow, isVertexArgon } from "./argon-window";
 type ChatPromptBuildOptions = {
@@ -527,6 +528,13 @@ export function appendEmptyGenerateGuardMessage(
     }
 
     messages.push({ role: "user", content: EMPTY_GENERATE_CONTINUATION_PROMPT });
+}
+
+function syncSentSnapshot(snapshot: DebugPromptSnapshot, request: ReturnType<typeof buildProviderRequest>) {
+    if (request.opusCachePolicy?.history?.coverage?.trial?.reply && getDebugPromptSnapshot()?.id === snapshot.id) {
+        setDebugPromptSnapshot({ ...snapshot, requestStats: measurePromptRequest(request.body, request.messagesForLog),
+            messages: debugMessagesFromRequest(request) });
+    }
 }
 
 export function publishDebugPromptSnapshot(params: {
@@ -841,7 +849,7 @@ export async function sendLLMStreamRequest(
 
     try {
         const startedAt = Date.now();
-        const response = await fetchLlmPayload(request, { signal: llmAbort.signal, diagnosticSessionId: options?.debugSessionId, trace: options?.trace, promptSnapshotId: promptSnapshot.id });
+        const response = await fetchLlmPayload(request, { signal: llmAbort.signal, diagnosticSessionId: options?.debugSessionId, trace: options?.trace, promptSnapshotId: promptSnapshot.id, onSerialized: sent => syncSentSnapshot(promptSnapshot,sent) });
         if (!response.ok) {
             const errorText = await response.text();
             const requestId = response.headers.get("x-float-request-id");
@@ -986,8 +994,7 @@ export async function sendLLMRequest(
     const requestMessages = toLlmRequestMessages(afterPlugins.messages);
     const request = buildProviderRequest(config, effectivePreset, requestMessages);
     const promptSnapshot = publishDebugPromptSnapshot({ request, config, preset: effectivePreset, meta, options, requestKind: "completion" });
-    const requestBodyJson = JSON.stringify(request.body);
-    const requestBodySize = requestBodyJson.length;
+    const requestBodySize = promptSnapshot.requestStats?.requestJsonChars ?? JSON.stringify(request.body).length;
     const requestTokenEstimate = Math.ceil(requestBodySize / 3);
     const messageSizes = request.messagesForLog.map((message) => (
         typeof message.content === "string" ? message.content.length : JSON.stringify(message.content).length
@@ -1009,7 +1016,7 @@ export async function sendLLMRequest(
     };
 
     console.log("[ChatEngine] Message roles:", request.messagesForLog.map((m, i) => `${i}:${m.role}`).join(" → "));
-    console.log("[ChatEngine] Request:", requestDebugInfo);
+
 
     const llmAbort = new AbortController();
     const llmTimeout = setTimeout(() => llmAbort.abort(), 500_000);
@@ -1017,7 +1024,12 @@ export async function sendLLMRequest(
 
     try {
         if (options?.backgroundTask) options.backgroundTask.requestId = promptSnapshot.id;
-        const response = await fetchLlmPayload(request, { signal: llmAbort.signal, diagnosticSessionId: options?.debugSessionId, trace: options?.trace, promptSnapshotId: promptSnapshot.id });
+        const response = await fetchLlmPayload(request, { signal: llmAbort.signal, diagnosticSessionId: options?.debugSessionId, trace: options?.trace, promptSnapshotId: promptSnapshot.id, onSerialized: (sent,chars) => {
+            syncSentSnapshot(promptSnapshot,sent);
+            requestDebugInfo.bodySize = chars;
+            requestDebugInfo.bodyTokenEstimate = Math.ceil(chars/3);
+            console.log("[ChatEngine] Request:", requestDebugInfo);
+        } });
 
         if (!response.ok) {
             const errorText = await response.text();
@@ -1198,7 +1210,7 @@ export async function sendLLMToolStreamRequest(
     const firedToolCallStarts = new Set<number>();
 
     try {
-        const response = await fetchLlmPayload(request, { signal: llmAbort.signal, diagnosticSessionId: options?.debugSessionId, trace: options?.trace, promptSnapshotId: promptSnapshot.id });
+        const response = await fetchLlmPayload(request, { signal: llmAbort.signal, diagnosticSessionId: options?.debugSessionId, trace: options?.trace, promptSnapshotId: promptSnapshot.id, onSerialized: sent => syncSentSnapshot(promptSnapshot,sent) });
 
         if (!response.ok) {
             const errorText = await response.text();
@@ -1360,7 +1372,7 @@ export async function sendLLMToolRequest(
     const detachExternalAbort = attachExternalAbort(llmAbort, options?.signal);
 
     try {
-        const response = await fetchLlmPayload(request, { signal: llmAbort.signal, diagnosticSessionId: options?.debugSessionId, trace: options?.trace, promptSnapshotId: promptSnapshot.id });
+        const response = await fetchLlmPayload(request, { signal: llmAbort.signal, diagnosticSessionId: options?.debugSessionId, trace: options?.trace, promptSnapshotId: promptSnapshot.id, onSerialized: sent => syncSentSnapshot(promptSnapshot,sent) });
 
         if (!response.ok) {
             const errorText = await response.text();
@@ -2204,6 +2216,15 @@ export function prependOfflineObNotice(messages: LlmRequestMessage[], config: Pi
     catch { /* Missing diagnostics must not affect the request. */ }
 }
 
+// A normal Opus request can have no window at all when observation and B
+// are both off. It must still break the previous trial's chain.
+export function registerOfflineMain(config: Pick<ApiConfig, "historyDraft" | "opusRound">) {
+    const draft = config.historyDraft?.();
+    if (!draft && config.opusRound) invalidateFixedC();
+    if (draft?.mode === "线下") draft.ordinaryOffline = true;
+    return draft;
+}
+
 export async function generateOfflineChatCompletion(
     session: ChatSession,
     history: ChatMessage[],
@@ -2222,6 +2243,7 @@ export async function generateOfflineChatCompletion(
             trace: options?.trace,
         },
     );
+    const offlineDraft = options?.historyJob && !session.isGroup ? registerOfflineMain(config) : undefined;
     const summaryTag = preset?.story_summary_tag?.trim() || "summary";
     const thinkingTag = preset?.thinking_tag?.trim() || "thinking";
     const offlineTagEnabled = preset?.offline_thinking_enabled === true;
@@ -2292,6 +2314,10 @@ export async function generateOfflineChatCompletion(
                     ? await executeMcpTool(server, name, call.args, options?.signal, true, character.id, diagnostic)
                     : { name: call.name, success: false, error: "线下模式仅允许调用已提供的 OB 工具。" };
                 success = outcome.success;
+                if (offlineDraft) {
+                    const detail = outcome.error || ("data" in outcome ? outcome.data : "") || "";
+                    noteOfflineObResult(offlineDraft,success,detail);
+                }
                 failed ||= !outcome.success;
                 content = formatNativeChatToolResult(outcome);
                 throwIfAborted(options?.signal);
@@ -2303,7 +2329,10 @@ export async function generateOfflineChatCompletion(
             diagnostic?.finish(success ? "complete" : "failed", { resultLength: content.length });
             if (diagnostic) options?.trace?.returned(diagnostic.id);
         }
-        if (failed) break;
+        if (failed) {
+            if (offlineDraft) offlineDraft.toolFailed = true;
+            break;
+        }
     }
 
     if (rawOutput === undefined && streaming) {

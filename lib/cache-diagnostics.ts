@@ -1,3 +1,4 @@
+import { failTrial } from "./fixed-c";
 import { observeWrite, verifyCoverage, onCoverageSaved } from "./history-window";
 import type { LlmRequestPayload } from "./llm-provider-adapter";
 import { openDiagnosticDatabase, type DiagnosticRequestSource, type ProactiveDiagnostic } from "./chat-diagnostic-trace";
@@ -398,7 +399,8 @@ export function recordOpus(ticket: OpusTicket, outcome: string, usage?: Record<s
     const details = usage?.prompt_tokens_details as Record<string, unknown> | undefined;
     const input = number(usage?.prompt_tokens), output = number(usage?.completion_tokens);
     const read = number(details?.cached_tokens), write = number(details?.cache_write_tokens);
-    if (outcome === "complete" && !ticket.continuation) observeWrite(ticket.round,write,read);
+    if (outcome !== "complete" && !ticket.continuation && ticket.policy?.history?.coverage?.trial) failTrial(ticket.policy.history.coverage);
+    if (outcome === "complete" && !ticket.continuation) observeWrite(ticket.round,write,read,ticket.id);
     const thinking = number((usage?.completion_tokens_details as Record<string,unknown>)?.reasoning_tokens);
     const normal = input!=null && read!=null && write!=null && input>=read+write ? input-read-write : undefined;
     const rate = ticket.status.endsWith("1h") ? 8 : ticket.status.endsWith("5m") ? 5 : undefined;

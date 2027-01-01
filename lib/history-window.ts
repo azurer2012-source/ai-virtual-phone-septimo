@@ -6,6 +6,7 @@ type Item = { tokens: number } & ({ kind: "entry"; sourceTag: string; entryId: s
 // A bounded record of the cut, not a global list of consumed interactions.
 type MomentCut = { excluded: string[]; overflow?: boolean; previous?: string; carried?: string[] };
 type Anchor = { start: string; end: string; digest: string[]; version: string; writes: number; round: string; at: number;
+    pendingBills?: { id: string; laterWrites: number }[];
     momentCut?: MomentCut; momentPrefix?: string[]; cycleId?: string; cycleStartedAt?: number; offlineTimes?: Record<string, string> };
 export type HistoryWindowDiagnostic = {
     state: "built" | "rebuilt" | "reused" | "paused" | "observing" | "unavailable" | "disabled";
@@ -17,7 +18,7 @@ export type HistoryWindowDiagnostic = {
 };
 export type WindowJob = { retry?: boolean; saved?: (offlineTurnId?: string) => void };
 type Wire = { role: string; content: unknown; tool_calls?: unknown };
-type EventGroup = { count: number; direct: number; expected?: string; invalidIdentity?: boolean; sources: string[]; tags: string[]; categories: string[] };
+type EventGroup = { count: number; direct: number; expected?: string; parts?: string; invalidIdentity?: boolean; sources: string[]; tags: string[]; categories: string[] };
 type Draft = {
     key: string; version: string; mode: string; budget: number; growth: number; enabled: boolean;
     blocked?: boolean; continuation?: boolean; old?: Anchor; job: WindowJob; round: string; observe: boolean;
@@ -26,6 +27,9 @@ type Draft = {
     alternative?: LlmRequestMessage[]; original?: LlmRequestMessage[];
     stats?: string; sent?: LlmRequestMessage[]; first?: string[];
     diagnostic?: HistoryWindowDiagnostic;
+    ordinaryOffline?: boolean;
+    toolFailed?: boolean;
+    toolAuthFailed?: boolean;
     implicit?: boolean;
     events?: Map<number, EventGroup>;
     rendered?: string[]; pendingInput?: boolean; inputKeys?: string[];
@@ -122,8 +126,7 @@ job, key, old, version: fingerprint([version, budget, growth]), mode, budget, gr
                     // A previous request may have reported usage since beginWindow.
                     // Replay this round's action against the latest committed counter.
                     if (current && d.keep && !d.implicit && d.proposed.at - current.at < 3_600_000) {
-                        const action = writeActions.get(d.proposed);
-                        d.proposed.writes = action === "clear" ? 0 : (current.writes ?? 0) + (action === "increment" ? 1 : 0);
+                        carryBills(current, d.proposed);
                     }
                     localStorage.setItem(key, JSON.stringify(d.proposed));
                     const coverage = d.diagnostic?.coverage;
@@ -131,6 +134,7 @@ job, key, old, version: fingerprint([version, budget, growth]), mode, budget, gr
                         coverage.saved = true;
                         if (typeof turn === "string" && turn.trim() && !turn.startsWith("offline_pending_")) coverage.savedPair = pairKey(turn);
                         try { saveListeners.get(coverage)?.(); } catch { /* Optional diagnostics only. */ }
+                        finally { saveListeners.delete(coverage); }
                     }
                     localStorage.removeItem(guardPrefix + key);
                     if (d.proposed.writes >= 2) notifyPause();
@@ -258,7 +262,10 @@ export function chooseStart(d: Draft, pool: Item[], history: ChatMessage[], base
         const parts: string[] = [];
         const finish = () => {
             const group = d.events!.get(index);
-            if (group && group.count === parts.length) group.expected = fingerprint(parts.join("\n\n"));
+            if (group && group.count === parts.length) {
+                group.expected = fingerprint(parts.join("\n\n"));
+                group.parts = fingerprint(parts);
+            }
             parts.length = 0;
         };
         for (const item of selected) {
@@ -266,6 +273,12 @@ export function chooseStart(d: Draft, pool: Item[], history: ChatMessage[], base
             const group: EventGroup = d.events.get(index) ?? { count: 0, direct: 0, sources: [], tags: [], categories: [] };
             const category = item.direct ? "direct" : item.category ?? "other";
             const source = fingerprint([category, id(item)]);
+            // story-storage derives the projection from the persisted assistant message.
+            if (category === "story" && (item.sourceTag !== "recent_events" ||
+                !/^story_projection_story_msg_\d+_[a-z0-9]+$/.test(item.entryId))) group.invalidIdentity = true;
+            if (category === "direct" && (item.sourceTag !== "recent_chat" ||
+                item.entryId?.startsWith("offline_pending_"))) group.invalidIdentity = true;
+            if (category === "moments" && item.sourceTag !== "recent_moments") group.invalidIdentity = true;
             if (!item.entryId?.trim() || !item.sourceTag?.trim() || identities.has(item.entryId)) group.invalidIdentity = true;
             if (category === "moments" && item.entryId?.startsWith("moment-batch:")) {
                 try {
@@ -482,33 +495,80 @@ export type HistoryDraft = Draft;
 // Responses may arrive before or after the UI confirms durable storage.
 const writeActions = new WeakMap<Anchor, "clear" | "increment">();
 const tracking = new Map<string, { key: string; state: Anchor }>();
-export function observeWrite(round: string, write?: number, readTokens?: number) {
+// A planned first write is owned by exactly one dispatched request. Its
+// combined bill cannot identify which breakpoint was written.
+const billOwners = new WeakMap<Anchor, { id: string; first: boolean }>();
+export function bindTrialBill(d: Draft, id: string, first: boolean) {
+    const state = tracking.get(d.round)?.state;
+    if (state && state === d.proposed && !billOwners.has(state)) billOwners.set(state,{id,first});
+}
+// Keep only unresolved warm rounds and the number of increments after each.
+// A clear supersedes all older bills. A planned C write is strictly neutral.
+function carryBills(current: Anchor, next: Anchor) {
+    const action = writeActions.get(next);
+    const delta = action === "increment" ? 1 : 0;
+    next.writes = action === "clear" ? 0 : current.writes + delta;
+    const pending = action === "clear" ? [] : (current.pendingBills ?? []).map(b =>
+        ({ id: b.id, laterWrites: b.laterWrites + delta }));
+    if (!action && !billOwners.get(next)?.first && tracking.get(next.round)?.state === next)
+        pending.push({ id: fingerprint(next.round), laterWrites: 0 });
+    if (pending.length) next.pendingBills = pending.slice(-100);
+    else delete next.pendingBills;
+}
+
+export function observeWrite(round: string, write?: number, readTokens?: number, id?: string) {
     const item = tracking.get(round);
     if (!item || write == null || readTokens == null) return;
+    const owner = billOwners.get(item.state);
+    if (owner && owner.id !== id) return;
     tracking.delete(round);
+    if (owner?.first) return;
     const { key, state } = item;
     writeActions.set(state, write >= 1024 ? "increment" : "clear");
     state.writes = write >= 1024 ? state.writes + 1 : 0;
-    if (read(key)?.round === round) {
-        try { localStorage.setItem(key, JSON.stringify(state)); if (state.writes >= 2) notifyPause() } catch { /* optional diagnostics */ }
+    const current = read(key);
+    if (!current || current.cycleId !== state.cycleId || current.version !== state.version) return;
+    const pending = current.pendingBills;
+    const idHash = fingerprint(round);
+    const index = pending?.findIndex(b => b.id === idHash) ?? -1;
+    if (!pending || index < 0) return; // not saved yet, superseded, or outside the warm chain
+    if (write >= 1024) {
+        current.writes++;
+        for (let i = 0; i < index; i++) pending[i].laterWrites++;
+        pending.splice(index,1);
+    } else {
+        current.writes = pending[index].laterWrites;
+        pending.splice(0,index+1);
     }
+    if (!pending.length) delete current.pendingBills;
+    try {
+        localStorage.setItem(key, JSON.stringify(current));
+        if (current.writes >= 2) notifyPause();
+    } catch { /* optional diagnostics */ }
 }
 
 // Positions are one-based in the final request. Never infer event provenance from text.
+const sourceKinds = ["direct","moments","story","reading","group","offline","other"] as const;
+function counts(group: EventGroup) {
+    return Object.fromEntries(sourceKinds.map(k => [k, group.categories.filter(t => t === k).length]));
+}
 type Segment = {
+    counts?: Record<string, number>; unsupported?: boolean;
     side: "before" | "after" | "unknown"; form: "opening" | "single" | "mixed";
     direct: number; total: number; categories: string[]; reason?: string;
     message?: number; block?: number; chars?: number; tokens?: number;
 };
 type Fixed = {
-    segment: number; end: number; source: string; input: string; pair?: string; reply?: number;
+    segment: number; end: number; parts?: string; source: string; input: string; pair?: string; reply?: number;
     adjacent: boolean; increment?: number; blocked?: string;
 };
 function pairKey(turn: string) {
     return fingerprint(["_user", "_assistant"].map(suffix => fingerprint(["msg", turn + suffix])));
 }
 
-type EventCoverage = {
+export type EventCoverage = {
+    trial?: { action: string; reason?: string; reply?: number; tool?: boolean };
+    toolCheck?: { definitionsChanged: boolean; choiceChanged: boolean; failed: boolean; auth: boolean };
     segments?: Segment[]; fixed?: Fixed; mixedFixed?: Fixed; savedPair?: string; verified?: boolean; size?: number; guard?: boolean;
     budget: number; limit: number; remaining?: number;
     a?: number; aBlock?: number; b?: number; before: number; after: number; ambiguous: number;
@@ -519,7 +579,9 @@ type EventCoverage = {
 };
 const saveListeners = new WeakMap<EventCoverage, () => void>();
 export function onCoverageSaved(coverage: EventCoverage, listener: () => void) {
-    if (!coverage.saved) saveListeners.set(coverage, listener);
+    if (coverage.saved) return;
+    const existing = saveListeners.get(coverage);
+    saveListeners.set(coverage, existing ? () => { try { existing(); } finally { listener(); } } : listener);
 }
 
 function locateEvents(d: Draft, wire: Wire[], open: number, end: number): EventCoverage {
@@ -543,7 +605,7 @@ function locateEvents(d: Draft, wire: Wire[], open: number, end: number): EventC
         for (const group of d.events?.values() ?? []) {
             result.ambiguous += group.direct;
             segments.push({ side: "unknown", form: "mixed", reason: "window", direct: group.direct,
-                total: group.count, categories: [...new Set(group.categories)] });
+                total: group.count, counts: counts(group), categories: [...new Set(group.categories)] });
         }
         return { ...result, state: "skip", skip: "boundary" };
     }
@@ -574,7 +636,9 @@ function locateEvents(d: Draft, wire: Wire[], open: number, end: number): EventC
         const leading = index === 0;
         const pos = leading ? open : (positions.get(history(index - 1)) ?? -1) + 1;
         const event = wire[pos], m = sent[pos];
-        const segment: Segment = { direct: group.direct, total: group.count, side: "unknown",
+        const supported = group.categories.every(k => k === "direct" || k === "moments" || k === "story");
+        invalidIdentity ||= !supported || !group.parts;
+        const segment: Segment = { counts: counts(group), unsupported: !supported, direct: group.direct, total: group.count, side: "unknown",
             categories: [...new Set(group.categories)], form: leading ? "opening" : new Set(group.categories).size > 1 ? "mixed" : "single" };
         segments.push(segment);
         let text = textAt(pos), block = 1;
@@ -618,7 +682,7 @@ function locateEvents(d: Draft, wire: Wire[], open: number, end: number): EventC
         result.tokens = segment.tokens;
         const gap = sent.slice(b+1,pos);
         const mixed = group.direct !== group.count;
-        const eligibleMix = mixed && group.categories.filter(category => category === "moments").length === group.count - group.direct;
+        const eligibleMix = mixed && supported;
         const badBoundary = !d.pendingInput || index !== end+1+gap.length || gap.length % 2 ||
             gap.some((g,i) => g.marker !== history(end+i+1) || g.role !== (i%2 ? "assistant" : "user") ||
                 !textAt(b+i+1) || (i%2 && !d.completeReplies?.has(end+i+1))) ||
@@ -635,6 +699,7 @@ function locateEvents(d: Draft, wire: Wire[], open: number, end: number): EventC
             const reply = result.candidate;
             const candidate: Fixed = {
                 segment: segments.length, end: pos+1, reply,
+                parts: fingerprint([...d.events.values()].slice(0,segments.length).map(g => g.parts)),
                 source: fingerprint([d.ids.slice(0,index), [...d.events.values()].slice(0,segments.length).map(g => g.sources)]),
                 input: d.inputKeys[index], pair: reply ? fingerprint(d.ids.slice(index,index+2)) : undefined,
                 // Only one new saved pair is eligible. Later system events may precede
@@ -664,15 +729,36 @@ function locateEvents(d: Draft, wire: Wire[], open: number, end: number): EventC
 }
 
 // Temporary evidence only. Ignore changes beyond the checked prefix.
+const trialDrafts = new WeakMap<object, Draft>();
+export function trialDraft(body: object) { return trialDrafts.get(body); }
+export function trialWindowCurrent(d: Draft) {
+    const anchor = read(d.key);
+    return isCurrentWindow(d) && !d.blocked && !failures(d.key) && !anchor?.writes &&
+        anchor?.round === d.old?.round && (!d.keep || (!!anchor && anchor.version === d.version &&
+            anchor.end === d.end && anchor.cycleId === d.old?.cycleId &&
+            fingerprint(anchor.digest) === fingerprint(d.old?.digest)));
+}
+const markedPackets = new WeakMap<EventCoverage, string>();
+export function sealMarkedPacket(c: EventCoverage, text: string) {
+    markedPackets.set(c, fingerprint(text));
+}
 const seals = new WeakMap<EventCoverage, { route: string; messages: string[]; key: string; round?: string }>();
 function evidence(url: string, body: Record<string, unknown>) {
     const { messages, ...params } = body;
     return { route: fingerprint([url, params]), messages: Array.isArray(messages) ? messages.map(fingerprint) : [] };
 }
-export function sealCoverage(c: EventCoverage, url: string, body: Record<string, unknown>, d: Draft) {
+export function sealCoverage(c: EventCoverage | undefined, url: string, body: Record<string, unknown>, d: Draft) {
+    if (d.ordinaryOffline) trialDrafts.set(body,d);
+    if (!c) return;
     try { seals.set(c, { ...evidence(url, body), key: d.key, round: d.old?.round }); } catch { /* no evidence */ }
 }
-export function verifyCoverage(c: EventCoverage, url: string, body: Record<string, unknown>) {
+export function verifyCoverage(c: EventCoverage, url: string, body: Record<string, unknown>, checkOnly = false) {
+    // Only the previously verified, byte-reversible packet is eligible here.
+    const packet = markedPackets.get(c);
+    if (!checkOnly && packet && packet === fingerprint(JSON.stringify(body)) && url === "https://openrouter.ai/api/v1/chat/completions") {
+        c.verified = true;
+        return;
+    }
     const expected = seals.get(c), actual = evidence(url,body);
     if (expected && !c.saved) {
         const anchor = read(expected.key);
@@ -691,7 +777,9 @@ export function verifyCoverage(c: EventCoverage, url: string, body: Record<strin
         marks[0] === mark(c.a,c.aBlock) && marks[1] === mark(c.b) &&
         marks.every(m => !!m && typeof m === "object" && "type" in m && m.type === "ephemeral" && "ttl" in m && m.ttl === "1h");
     const f = c.fixed ?? c.mixedFixed;
-    c.verified = valid && (changed < 0 || changed >= (f?.reply ?? (f ? f.end+1 : c.b ?? 0)));
+    const verified = valid && (changed < 0 || changed >= (f?.reply ?? (f ? f.end+1 : c.b ?? 0)));
+    if (checkOnly) return verified;
+    c.verified = verified;
     for (const s of c.segments ?? []) {
         if (!s.message || s.side === "unknown" || expected?.messages[s.message-1] === actual.messages[s.message-1]) continue;
         c[s.side] -= s.direct;

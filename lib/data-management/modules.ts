@@ -6,6 +6,7 @@ import type { DataModuleDefinition, DataModuleId } from "./types";
 // volatile localStorage while the real data lives in IndexedDB; deleting a flag
 // while the DB still has data would shadow real data with empty caches on reload.
 const RESERVED_LOCAL_STORAGE_KEYS = [
+  "float.offline.fixedC.v1",
   "ai_phone_idb_migrated_v1",
   "ai_phone_settings_idb_migrated_v1",
 ];

@@ -115,6 +115,17 @@ export function exportOpusDiagnostics(groups: OpusGroup[], scope: "round" | "vis
                     history: history && {
                         state: oneOf(history.state, ["built", "rebuilt", "reused", "paused", "observing", "unavailable", "disabled"]),
                         reason: oneOf(history.reason, ["first", "limit", "settings", "rewrite_pause", "validation_pause", "validation", "not_enabled"]),
+                        toolCheck: history.coverage?.toolCheck && {
+                            definitionsChanged: history.coverage.toolCheck.definitionsChanged === true,
+                            choiceChanged: history.coverage.toolCheck.choiceChanged === true,
+                            failed: history.coverage.toolCheck.failed === true, auth: history.coverage.toolCheck.auth === true,
+                        },
+                        trial: history.coverage?.trial && {
+                            action: oneOf(history.coverage.trial.action, ["wait","observe","first","reuse","skip","exit"]),
+                            reason: oneOf(history.coverage.trial.reason, ["window","tool_failed","no_main","tools","choice","retry","ownership","guard","wire","boundary","mapping","identity","plugin","sequence","interval","prefix","capacity","storage"]),
+                            reply: num(history.coverage.trial.reply), tool: history.coverage.trial.tool === true,
+                            combinedWrite: history.coverage.trial.action === "first" && item.write != null ? num(item.write) : undefined,
+                        },
                         coverage: history.coverage && exportCoverage(history.coverage, item.id, snapshots),
                         cycle: alias("cycle", history.cycleId), originIncluded: !!history.cycleId && cycleStarts.has(history.cycleId),
                     },
@@ -128,6 +139,11 @@ export function exportOpusDiagnostics(groups: OpusGroup[], scope: "round" | "vis
     };
 }
 
+function exportCounts(counts?: Record<string, number>) {
+    if (!counts) return;
+    return { direct: num(counts.direct), moments: num(counts.moments), story: num(counts.story),
+        reading: num(counts.reading), group: num(counts.group), offline: num(counts.offline), other: num(counts.other) };
+}
 type Coverage = NonNullable<NonNullable<CacheSnapshot["history"]>["coverage"]>;
 function exportCoverage(c: Coverage, id: string, snapshots: CacheSnapshot[]) {
     // No final body was available. Keep window metadata, never expose assembly
@@ -162,7 +178,8 @@ function exportCoverage(c: Coverage, id: string, snapshots: CacheSnapshot[]) {
     return {
         segments: c.segments?.map(g => ({
             side: oneOf(g.side, ["before","after","unknown"]), form: oneOf(g.form, ["opening","single","mixed"]),
-            categories: g.categories.map(k => oneOf(k, ["direct","reading","group","moments","offline","other"])),
+            categories: g.categories.map(k => oneOf(k, ["direct","reading","group","moments","story","offline","other"])),
+            counts: exportCounts(g.counts), unsupportedSource: g.unsupported === true || undefined,
             direct: num(g.direct), total: num(g.total), start: num(g.message), end: num(g.message),
             startBlock: num(g.block), endBlock: num(g.block), utf16: num(g.chars), estimatedTokens: num(g.tokens),
             reason: oneOf(g.reason, ["mapping","content","opening","wire","window"]),
@@ -220,6 +237,7 @@ function opportunity(id: string, snapshots: CacheSnapshot[], mixed = false) {
     const assess = (s: CacheSnapshot): Record<string, unknown> => {
         const c = s.history!.coverage!, f = candidate(c);
         const tool = s.source?.kind === "tool_result";
+        if (tool && c.toolCheck?.failed) return { action: "skip", reason: "tool_failed" };
         if (!tool && (!main(s) || !c.savedPair)) return { action: "skip", reason: "unsaved" };
         if (!tool && (c.skip === "missing" || (mixed && !f))) {
             const prior = preceding(s, c.previousRound);
@@ -230,7 +248,7 @@ function opportunity(id: string, snapshots: CacheSnapshot[], mixed = false) {
             f?.blocked === "identity" ? "identity" : f?.blocked === "plugin" ? "plugin" : c.skip === "mixed" ? "mixed" : "boundary" };
         const segment = c.segments?.[f.segment-1];
         const detail = { segment: f.segment, eventEnd: f.end, reply: f.reply,
-            ...(mixed && segment ? { direct: segment.direct, moments: segment.total - segment.direct, remaining: c.remaining } : {}),
+            ...(mixed && segment ? { direct: segment.direct, moments: num(segment.counts?.moments), story: num(segment.counts?.story), remaining: c.remaining } : {}),
             eventEstimatedTokens: c.segments?.[f.segment-1].tokens, incrementEstimatedTokens: f.increment };
         const round = tool ? s.opusRound : c.previousRound;
         const prior = preceding(s,round);
@@ -246,7 +264,7 @@ function opportunity(id: string, snapshots: CacheSnapshot[], mixed = false) {
             const left = prefix(prior,end), right = prefix(s,end);
             if (left !== undefined && right !== undefined) return left === right;
         };
-        const sameEvent = compare(f.end);
+        const sameEvent = (f.parts || a.parts) && f.parts !== a.parts ? false : compare(f.end);
         const sameInput = f.input === a.input;
         const sameReply = f.pair && (a.pair ?? old.savedPair) ? f.pair === (a.pair ?? old.savedPair) : undefined;
         const samePrefix = a.reply && f.reply ? compare(f.reply) : undefined;

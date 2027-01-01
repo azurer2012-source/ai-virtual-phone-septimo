@@ -585,7 +585,7 @@ function buildOpenAICompatibleRequest(
     }
     const url = buildChatCompletionsUrl(baseUrl);
     const opusStatus = draft ? applyWindow(draft, body, messages, status, encode) : status;
-    if (draft?.diagnostic?.coverage) sealCoverage(draft.diagnostic.coverage, url, body, draft);
+    if (draft?.diagnostic?.coverage || draft?.ordinaryOffline) sealCoverage(draft.diagnostic?.coverage, url, body, draft);
     return {
         ...(opus ? { opusRound: config.opusRound, opusStatus, opusContinuation: continuation, opusCachePolicy: {
             fixed: status === "固定前缀 1h" ? "1h" : status === "固定前缀 5m" ? "5m" : status === "固定缓存关闭" ? "off" : "unavailable",
