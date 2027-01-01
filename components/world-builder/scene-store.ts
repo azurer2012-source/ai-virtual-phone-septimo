@@ -50,38 +50,6 @@ export interface PresetModel {
 }
 
 export const PRESET_MODELS: PresetModel[] = [
-  // 地形（待补充精致模型）
-  // 结构
-  { name: "红砖墙", url: "/models/tavern/lowpoly/红砖墙面板glb.glb", category: "结构" },
-  { name: "木地板", url: "/models/tavern/lowpoly/木地板面板第二版.glb", category: "结构" },
-  { name: "木墙板", url: "/models/tavern/lowpoly/单块木墙板.glb", category: "结构" },
-  { name: "木质横梁", url: "/models/tavern/lowpoly/木质横梁.glb", category: "结构" },
-  { name: "木质护墙板", url: "/models/tavern/lowpoly/木质护墙板.glb", category: "结构" },
-  { name: "砖柱", url: "/models/tavern/lowpoly/砖柱.glb", category: "结构" },
-  { name: "拱形砖门框", url: "/models/tavern/lowpoly/拱形砖门框.glb", category: "结构" },
-  { name: "木门板", url: "/models/tavern/lowpoly/古典木质门板.glb", category: "结构" },
-  // 家具
-  { name: "圆桌", url: "/models/tavern/lowpoly/圆形桌子.glb", category: "家具" },
-  { name: "吧台柜台", url: "/models/tavern/lowpoly/木制吧台柜台.glb", category: "家具" },
-  { name: "酒馆椅子", url: "/models/tavern/lowpoly/木制酒馆椅子.glb", category: "家具" },
-  { name: "吧台椅", url: "/models/tavern/lowpoly/吧台椅.glb", category: "家具" },
-  { name: "方椅子", url: "/models/tavern/lowpoly/带椅背方椅子.glb", category: "家具" },
-  { name: "竖式钢琴", url: "/models/tavern/lowpoly/竖式钢琴.glb", category: "家具" },
-  { name: "壁炉", url: "/models/tavern/lowpoly/壁炉.glb", category: "家具" },
-  { name: "酒瓶陈列架", url: "/models/tavern/lowpoly/酒瓶陈列架.glb", category: "家具" },
-  // 装饰
-  { name: "吊灯", url: "/models/tavern/lowpoly/工业风吊灯.glb", category: "装饰" },
-  { name: "蜡烛灯", url: "/models/tavern/lowpoly/立式蜡烛灯.glb", category: "装饰" },
-  { name: "招牌木板", url: "/models/tavern/lowpoly/酒馆招牌木板.glb", category: "装饰" },
-  { name: "装饰边框", url: "/models/tavern/lowpoly/装饰木质边框.glb", category: "装饰" },
-  { name: "装饰面板", url: "/models/tavern/lowpoly/木质复古装饰面板.glb", category: "装饰" },
-  { name: "酒桶", url: "/models/tavern/lowpoly/重叠的酒桶.glb", category: "装饰" },
-  // 道具
-  { name: "左轮手枪", url: "/models/tavern/lowpoly/左轮手枪.glb", category: "道具" },
-  { name: "威士忌酒瓶", url: "/models/tavern/lowpoly/威士忌酒瓶.glb", category: "道具" },
-  { name: "扑克牌", url: "/models/tavern/lowpoly/扑克牌.glb", category: "道具" },
-  // 现代结构件
-  { name: "护墙板", url: "/models/modern/木质护墙板.glb", category: "结构" },
   // 灯光
   { name: "暖黄灯泡", url: "light://point-warm", category: "灯光" },
   { name: "冷白灯泡", url: "light://point-cool", category: "灯光" },
