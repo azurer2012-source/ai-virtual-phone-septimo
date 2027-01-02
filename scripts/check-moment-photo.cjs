@@ -109,7 +109,7 @@ async function checkPostTasks() {
         },
         findRecentDuplicateMomentPost:()=>scenario==="duplicate",loadChatContacts:()=>[],
         addMomentPost:()=>({id:"p"+(++stored)}),attachMomentPhotoInBackground:id=>photos.push(id),
-        incrementEventCounter:noop,maybeRunSummarization:async()=>{},dispatchMomentsUpdated:noop,
+        recordProjectionEvent:noop,maybeRunSummarization:async()=>{},dispatchMomentsUpdated:noop,
         generateNPCReactions:noop,saveMomentPostTask:task=>tasks.push(task),
     };
     const js=ts.transpileModule("let isGenerating=false;\n"+extract("triggerAIPost")+"\n"+extract("callLLM"),

@@ -6,7 +6,7 @@ import { getWeekStartIso } from "./calendar-utils";
 import { ChatEngineError, sendLLMRequestPreferStream } from "./chat-engine";
 import { assemblePromptPayload, type LLMMessage } from "./llm-prompt-assembler";
 import { MacroEngine, postProcessTrim } from "./macro-engine";
-import { loadMemoryConfig, incrementEventCounter } from "./memory-storage";
+import { loadMemoryConfig, recordProjectionEvent } from "./memory-storage";
 import { formatCoreMemories, formatLongTermMemories } from "./memory-injector";
 import { retrieveCoreMemoriesForPrompt, retrieveMemoriesForPrompt } from "./memory-service";
 import { maybeRunSummarization } from "./memory-summarizer";
@@ -253,7 +253,7 @@ export async function summarizeAndRecordBlackMarketScene(sessionId: string): Pro
   });
 
   try {
-    incrementEventCounter(finalSession.characterId);
+    await recordProjectionEvent(finalSession.characterId, "story:black_market_theater_" + sessionId);
     maybeRunSummarization(finalSession.characterId, finalSession.characterName)
       .catch(err => console.warn("[BlackMarketScene] Summarization check failed:", err));
   } catch (err) {

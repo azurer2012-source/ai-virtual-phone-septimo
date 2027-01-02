@@ -270,17 +270,11 @@ export function getEventCounter(characterId: string): number {
     return val ? parseInt(val, 10) || 0 : 0;
 }
 
-export function incrementEventCounter(characterId: string): number {
-    const next = getEventCounter(characterId) + 1;
-    if (typeof window !== "undefined") {
-        kvSet(EVENT_COUNTER_PREFIX + characterId, String(next));
-    }
-    return next;
-}
-
-export function resetEventCounter(characterId: string): void {
-    if (typeof window === "undefined") return;
-    kvSet(EVENT_COUNTER_PREFIX + characterId, "0");
+// Writers without a stable material ID retain their original units. Only a
+// complete pass can safely settle these contributions.
+export type EventSource = "group_chat" | "chat" | "cocreate";
+export async function incrementEventCounter(characterId: string, units = 1, source?: EventSource): Promise<void> {
+    await recordMemoryEvents(characterId, {}, undefined, units, source);
 }
 
 export function getLastSummarizedTimestamp(characterId: string): string | null {
@@ -324,6 +318,11 @@ export function setLastCoreSummarizedTimestamp(characterId: string, ts: string):
 
 // 与长期记录在同一数据库、同一事务提交；备份/恢复和记忆模块清除包含整个数据库。
 export type SummaryProgress = {
+    eventGroups?: Record<string, string[]>;
+    frozenEvents?: number;
+    unassigned?: number;
+    sourceCounts?: Partial<Record<EventSource, number>>;
+    revision?: number;
     characterId: string;
     coveredAt?: string;
     coveredIds?: string[];
@@ -351,18 +350,129 @@ export async function loadSummaryProgress(characterId: string): Promise<SummaryP
     } finally { db.close(); }
 }
 
-export async function saveSummaryProgress(progress: SummaryProgress, entry?: MemoryEntry): Promise<void> {
+export async function saveSummaryProgress(progress: SummaryProgress, entry?: MemoryEntry, settled = 0, sourceDebits: SummaryProgress["sourceCounts"] = {}): Promise<void> {
     const db = await openDb();
     if (!db) throw new Error("记忆数据库不可用，未保存");
     try {
         const tx = db.transaction(entry ? [STORE_NAME, SUMMARY_STORE] : [SUMMARY_STORE], "readwrite");
-        tx.objectStore(SUMMARY_STORE).put(progress);
+        const store = tx.objectStore(SUMMARY_STORE);
+        const read = store.get(progress.characterId);
+        read.onsuccess = () => {
+            const current: SummaryProgress = read.result || { characterId: progress.characterId };
+            if ((current.revision ?? 0) !== (progress.revision ?? 0)) { tx.abort(); return; }
+            const groups = { ...current.eventGroups };
+            if (entry) {
+                const covered = new Set(entry.metadata?.summaryMaterialIds as string[] | undefined);
+                for (const [key, ids] of Object.entries(groups)) {
+                    if (!progress.eventGroups?.[key]) continue;
+                    groups[key] = ids.filter(id => !covered.has(id));
+                    if (!groups[key].length) delete groups[key];
+                }
+            }
+            const unassigned = Math.max(0, (current.unassigned ?? getEventCounter(progress.characterId)) - settled);
+            const sourceCounts = { ...current.sourceCounts };
+            for (const source of Object.keys(sourceDebits) as EventSource[]) {
+                sourceCounts[source] = Math.max(0, (sourceCounts[source] || 0) - (sourceDebits[source] || 0));
+            }
+            store.put({ ...progress, sourceCounts, unassigned, eventGroups: groups, revision: (current.revision ?? 0) + 1 });
+        };
         if (entry) tx.objectStore(STORE_NAME).add(entry);
         await new Promise<void>((resolve, reject) => {
             tx.oncomplete = () => resolve();
             tx.onerror = tx.onabort = () => reject(tx.error || new Error("记忆保存被中断"));
         });
+        progress.revision = (progress.revision ?? 0) + 1;
     } finally { db.close(); }
+}
+
+// Only identities are retained. Read-modify-write in one transaction so concurrent
+// chat receipts cannot overwrite each other or a summary in flight.
+export type ChatReplacement = { oldKeys: string[]; newKeys: string[] };
+
+export async function migrateChatEvents(characterId: string, replacements: ChatReplacement[]) {
+    const db = await openDb();
+    if (!db) throw Error("记忆数据库不可用");
+    try {
+        const tx = db.transaction(SUMMARY_STORE, "readwrite");
+        const store = tx.objectStore(SUMMARY_STORE);
+        const read = store.get(characterId);
+        read.onsuccess = () => {
+            const row: SummaryProgress | undefined = read.result;
+            if (!row) return;
+            const covered = new Set(row.processedIds);
+            for (const {oldKeys, newKeys} of replacements) {
+                const old = new Set(oldKeys);
+                if (oldKeys.length && oldKeys.every(key => covered.has(key))) {
+                    newKeys.forEach(key => covered.add(key));
+                }
+                for (const [key, members] of Object.entries(row.eventGroups || {})) {
+                    if (!members.some(id => old.has(id))) continue;
+                    const next = new Set(members.filter(id => !old.has(id)));
+                    newKeys.forEach(id => { if (!covered.has(id)) next.add(id); });
+                    if (next.size) row.eventGroups![key] = [...next];
+                    else delete row.eventGroups![key];
+                }
+            }
+            if (row.processedIds) row.processedIds = [...covered];
+            row.revision = (row.revision ?? 0) + 1;
+            store.put(row);
+        };
+        await new Promise<void>((resolve, reject) => {
+            tx.oncomplete = () => resolve();
+            tx.onabort = () => reject(tx.error);
+        });
+    } finally { db.close(); }
+}
+
+export async function recordMemoryEvents(characterId: string, additions: Record<string, string[]>, active = () => true, units = 0, source?: EventSource, removed: string[] = []) {
+    if (!units && !removed.length && !Object.keys(additions).length) return;
+    const db = await openDb();
+    if (!db) throw Error("记忆数据库不可用");
+    try {
+        const tx = db.transaction(SUMMARY_STORE, "readwrite");
+        const store = tx.objectStore(SUMMARY_STORE);
+        const read = store.get(characterId);
+        read.onsuccess = () => {
+            if (!active()) return;
+            const row: SummaryProgress = read.result || { characterId };
+            row.unassigned ??= getEventCounter(characterId);
+            if (source) {
+                const counts = row.sourceCounts ??= {};
+                counts[source] = (counts[source] || 0) + units;
+            } else row.unassigned += units;
+            const groups = row.eventGroups ??= {};
+            if (removed.length) {
+                const deleted = new Set(removed);
+                for (const [key, members] of Object.entries(groups)) {
+                    groups[key] = members.filter(id => !deleted.has(id));
+                    if (!groups[key].length) delete groups[key];
+                }
+            }
+            const seen = new Set([...(row.processedIds || []), ...Object.values(groups).flat()]);
+            for (const [key, members] of Object.entries(additions)) {
+                const fresh = key.startsWith("projection:") ? members : members.filter(id => !seen.has(id));
+                if (fresh.length) groups[key] = [...(groups[key] || []), ...fresh];
+                fresh.forEach(id => seen.add(id));
+            }
+            store.put(row);
+        };
+        await new Promise<void>((resolve, reject) => {
+            tx.oncomplete = () => resolve();
+            tx.onabort = () => reject(tx.error);
+        });
+    } finally { db.close(); }
+}
+
+// One projection can represent multiple actions. Each action keeps its own weight.
+export async function recordProjectionEvent(characterId: string, material: string, weight = 1) {
+    const key = "projection:" + crypto.randomUUID();
+    try {
+        await recordMemoryEvents(characterId, Object.fromEntries(
+            Array.from({ length: weight }, (_, i) => [key + ":" + i, [material]])));
+    } catch (error) {
+        // Do not turn a published post into a failed task or retry its side effects.
+        console.warn("[Memory] projection receipt failed", error);
+    }
 }
 
 export async function loadSummaryCoreCount(characterId: string): Promise<number> {

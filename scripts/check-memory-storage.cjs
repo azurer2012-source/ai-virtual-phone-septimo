@@ -22,8 +22,152 @@ modules.toolWrite = ts.transpileModule(
     + "\nexports.write = persistMemoryWriteRequest;",
     {compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}
 ).outputText;
+for (const name of ["chat-db","chat-storage","kv-db"]) modules["./"+name] = ts.transpileModule(
+    fs.readFileSync(path.join(root,"lib",name+".ts"),"utf8").replaceAll("AiPhoneChatDB","EditChatDB").replaceAll("AiPhoneKvDB","EditKvDB"),
+    {compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
 const harness = String.raw`
 const sources=MODULES;
+async function testEdits(check,mem,summary,calls){
+    const real={'./character-storage':{loadCharacters:()=>[{id:'editor'},{id:'retry'},{id:'member'}]},'./text-tool-protocol':{extractTextToolDirectiveText:()=>''},dexie:{default:window.Dexie},'./memory-storage':mem,'./memory-summary-activity':require('./memory-summary-activity'),
+        './llm-prompt-assembler':{formatChatTimestamp:t=>t},'./short-term-assembler':loaded['./short-term-assembler']};
+    function load(n){
+        if(real[n])return real[n];
+        const out=real[n]={};
+        if(sources[n]&& !['./settings-storage'].includes(n))new Function('exports','require',sources[n])(out,load);
+        return out;
+    }
+    const db=load('./chat-db').chatDb,chat=load('./chat-storage'),kv=load('./kv-db'),off=load('./chat-offline-storage'),src=load('./memory-summary-source');
+    const tick=()=>new Promise(r=>setTimeout(r,30));
+    const row={sessionId:'edit',createdAt:'2027-01-01T00:00:00Z',status:'sent',content:'test'};
+    await db.sessions.bulkPut([{id:'edit',contactId:'editor'},{id:'retry-session',contactId:'retry'},{id:'room',contactId:'group_room',isGroup:true,participantIds:['member']}]);
+    await db.messages.bulkPut([{...row,id:'u',role:'user',order:0},{...row,id:'a',role:'assistant',responseBatchId:'batch',order:1}]);
+    await db.messages.bulkPut(['x','y','z'].map((id,i)=>({...row,id,sessionId:'room',role:'assistant',responseRoundId:'round',responseBatchId:id,senderCharacterId:i===1?'other':'member',order:i})));
+    await kv.hydrateKvDb();await chat.hydrateChatStorage();
+    const read=async id=>{
+        const p=await mem.loadSummaryProgress(id);
+        const pending=summary.pendingSummaryEntries(id,p,await src.loadFreshSummaryTimeline(id));
+        return [summary.eventBalance(p,pending),pending.length];
+    };
+    const legacyKey='ai_phone_chat_offline_turns:retry-session';
+    const oldTurn={id:'historic',sessionId:'retry-session',createdAt:row.createdAt,summary:'old',summaryTag:'summary',userContent:'u',assistantContent:'a'};
+    await kv.kvSetAsync(legacyKey,JSON.stringify([oldTurn]));
+    off.saveChatOfflineTurns('retry-session',off.loadChatOfflineTurns('retry-session'));await tick();
+    check((await read('retry')).join()==='0,1','historical summary backfilled');
+    off.deleteChatOfflineTurn('retry-session','historic');await tick();
+    await src.settlePrivateEvents('editor','run',['u'],['a'],()=>true);
+    const before=await read('editor');
+    chat.replaceResponseBatchWithParts('edit','batch','edited',[{content:'edited'}]);await tick();
+    const after=await read('editor');
+    const put=IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put=function(...args){
+        const result=put.apply(this,args);
+        if(this.transaction.db.name==='EditKvDB'){IDBObjectStore.prototype.put=put;this.transaction.abort()}
+        return result;
+    };
+    const append=()=>off.appendChatOfflineTurn({sessionId:'retry-session',userContent:'u',assistantContent:'a',summary:'ok',summaryTag:'summary'});
+    append();await tick();const failed=await read('retry');
+    check(load('./memory-summary-activity').hasMemoryPersistenceFailure('retry'),'missing offline guard');
+    append();await tick();const recovered=await read('retry');
+    check(!load('./memory-summary-activity').hasMemoryPersistenceFailure('retry'),'offline guard stuck');
+    const report=JSON.stringify([before,after,failed,recovered]);
+    check(report==='[[2,2],[2,2],[0,0],[2,2]]','edit/retry '+report);
+    const activity=load('./memory-summary-activity');
+    async function expect(id,n,pending=n){
+        for(let i=0;i<100&&activity.isMemoryChatBusy(id);i++)await tick();
+        const actual=await read(id);
+        check(!activity.isMemoryChatBusy(id)&&actual.join()===[n,pending].join(),id+' expected '+[n,pending]+' got '+actual);
+    }
+    const edit=(parts,options)=>chat.replaceResponseBatchWithParts('edit','batch','edit',parts.map(content=>({content})),options);
+    const split=edit(['x','y'],{toolCallContent:'hidden'});
+    await expect('editor',2,3);
+    check((await mem.loadSummaryProgress('editor')).eventGroups['reply:run'].length===2,'tool counted');
+    chat.replaceMessageWithParts(split[0].id,[{content:'1'},{content:'2'}]);
+    await expect('editor',2,4);
+    edit(['merged']);edit(['again']);await expect('editor',2);
+    await src.settleGroupEvents(['member'],undefined,new Map(['x','y','z'].map(id=>[id,[id]])),()=>true);
+    chat.replaceGroupResponseRound('room','round','edit',['m','n','o'].map((id,i)=>({content:id,responseBatchId:id,senderCharacterId:i===1?'other':'member'})));
+    await expect('member',3);
+    check(Object.values((await mem.loadSummaryProgress('member')).eventGroups).every(ids=>ids.length===1),'group batches merged');
+    function abortOnce(name,store,skip=0){
+        IDBObjectStore.prototype.put=function(...args){
+            const result=put.apply(this,args);
+            if(this.transaction.db.name===name&&this.name===store&&skip--===0){IDBObjectStore.prototype.put=put;this.transaction.abort()}
+            return result;
+        };
+    }
+    const failures=[],commits=[];
+    window.addEventListener(chat.CHAT_EDIT_FAILED_EVENT,e=>failures.push(e.detail.sessionId));
+    window.addEventListener(chat.CHAT_RESPONSE_BATCH_REPLACED_EVENT,e=>commits.push(e.detail.messages[0].content));
+    abortOnce('EditChatDB','messages');edit(['failed']);await expect('editor',2);
+    check((await db.messages.toArray()).some(m=>m.content==='again'),'edit not rolled back');
+    const snapshot=async (session='edit')=>{
+        const rows=messages=>messages.filter(m=>m.sessionId===session&&m.role==='assistant').sort(chat.compareChatMessages).map(m=>[m.content,m.id,m.order]);
+        return [rows(chat.loadChatMessages(session)),rows(await db.messages.toArray())];
+    };
+    const verify=async(session,text)=>{
+        const [cached,stored]=await snapshot(session);
+        check(JSON.stringify(cached)===JSON.stringify(stored)&&cached.at(-1)[0]===text,'mismatch '+JSON.stringify([cached,stored]));
+        const sess=chat.loadChatSessions().find(s=>s.id===session),disk=await db.sessions.get(session);
+        check(sess.lastMessageId===cached.at(-1)[1]&&disk.lastMessageId===sess.lastMessageId&&disk.lastMessagePreview===text,'preview '+JSON.stringify([sess,disk]));
+    };
+    await verify('edit','again');
+    edit(['saved']);await expect('editor',2);
+    abortOnce('EditChatDB','messages');edit(['failed-one']);edit(['rapid-two']);await expect('editor',2);
+    await verify('edit','saved');const rapid=await snapshot();
+    edit(['third']);await expect('editor',2);
+    const third=await snapshot();
+    check(JSON.stringify(rapid[0])===JSON.stringify(rapid[1])&&third.every(rows=>rows[0][0]==='third'),'rapid '+JSON.stringify([rapid,third]));
+    await verify('edit','third');
+    abortOnce('EditChatDB','messages',1);edit(['first-ok']);edit(['last-failed']);await expect('editor',2);
+    await verify('edit','first-ok');
+    abortOnce('EditChatDB','messages');edit(['split','two']);edit(['merged']);await expect('editor',2);
+    await verify('edit','first-ok');
+    check(commits.join()==='saved,third,first-ok'&&failures.length===4,'edit notifications '+[commits,failures]);
+    const groupEdit=text=>chat.replaceGroupResponseRound('room','round',text,['m','n',text].map((content,i)=>({content,responseBatchId:text+i,senderCharacterId:i===1?'other':'member'})));
+    abortOnce('EditChatDB','messages');groupEdit('fail');groupEdit('dependent');await expect('member',3);
+    await verify('room','o');groupEdit('group-retry');await expect('member',3);await verify('room','group-retry');
+    check(failures.at(-1)==='room','group failure event');
+    abortOnce('ai_phone_memory_db_v1','summary_progress');edit(['registration failure']);await tick();
+    check(activity.hasMemoryPersistenceFailure('editor'),'edit registration failure');
+    edit(['retry']);await expect('editor',2);
+    const retry=()=>off.saveChatOfflineTurns('retry-session',off.loadChatOfflineTurns('retry-session'));
+    abortOnce('EditKvDB','entries');append();await tick();retry();await expect('retry',3);
+    abortOnce('EditKvDB','entries');const lost=append();await tick();
+    off.deleteChatOfflineTurn('retry-session',lost.id);await expect('retry',3);
+    abortOnce('ai_phone_memory_db_v1','summary_progress');append();await tick();
+    check(activity.hasMemoryPersistenceFailure('retry')&&(await read('retry')).join()==='3,4','registration abort');
+    retry();await expect('retry',4);
+    const empty=off.appendChatOfflineTurn({sessionId:'retry-session',userContent:'u',assistantContent:'a',summary:'',summaryTag:'summary'});
+    await expect('retry',4);
+    off.updateChatOfflineTurn('retry-session',empty.id,{summary:'filled'});await expect('retry',5);
+    const save=kv.kvSetAsync;
+    let release;
+    const delay=new Promise(r=>release=r);
+    kv.kvSetAsync=async(...args)=>{await save(...args);await delay};
+    append();kv.kvSetAsync=save;append();await tick();release();await expect('retry',7);
+    append();append();append();await expect('retry',10);
+    for(let i=0;i<4;i++){
+        const u='user'+i,a='reply'+i;
+        await db.messages.bulkPut([{...row,id:u,role:'user'},{...row,id:a,role:'assistant'}]);
+        await src.settlePrivateEvents('editor','extra'+i,[u],[a],()=>true);
+    }
+    await expect('editor',10);
+    const timeline=loaded['./memory-summary-source'],original=timeline.loadFreshSummaryTimeline;
+    timeline.loadFreshSummaryTimeline=src.loadFreshSummaryTimeline;
+    try{
+        for(const id of ['editor','retry']){
+            const start=calls();
+            await summary.maybeRunSummarization(id,id);await summary.maybeRunSummarization(id,id);
+            check(calls()===start+1,'threshold '+id+' '+JSON.stringify(await mem.loadSummaryProgress(id)));
+            await expect(id,0);
+        }
+        edit(['already','covered']);await expect('editor',0);
+        retry();await expect('retry',0);
+        sessionStorage.setItem('edited-rows',JSON.stringify(await db.messages.toArray()));
+    }finally{timeline.loadFreshSummaryTimeline=original}
+
+}
+
 const cache=new Map();const loaded={'./kv-db':{kvGet:k=>cache.get(k)||null,kvSet:(k,v)=>cache.set(k,v),registerKvMigration(){},registerDynamicPrefix(){}}};
 function require(n){if(!loaded[n]){const exports={};new Function('exports','require',sources[n])(exports,require);loaded[n]=exports}return loaded[n]}
 const check=(v,m)=>{if(!v)throw Error(m)};const finish=m=>document.body.textContent=m;
@@ -35,11 +179,14 @@ loaded['./chat-storage']={hydrateChatStorage:async()=>{},loadChatSessions:()=>[]
 const readRows=(name,store)=>new Promise((resolve,reject)=>{const r=indexedDB.open(name);r.onsuccess=()=>{const db=r.result,q=db.transaction(store).objectStore(store).getAll();q.onsuccess=()=>{resolve(q.result);db.close()};q.onerror=()=>reject(q.error)};r.onerror=()=>reject(r.error)});
 loaded['./kv-db'].kvReadPersisted=async key=>(await readRows('AiPhoneKvDB','entries')).find(row=>row.key===key)?.value||null;
 loaded['./chat-db']={chatDb:{sessions:{toArray:()=>readRows('AiPhoneChatDB','sessions')},messages:{where:()=>({anyOf:ids=>({toArray:async()=>(await readRows('AiPhoneChatDB','messages')).filter(m=>ids.includes(m.sessionId))})})}}};
-loaded['./short-term-assembler']={loadNativeTimeline:(id,options)=>options?.chatSnapshot?[...options.chatSnapshot.messages.map(m=>({id:m.id,sourceApp:'chat',sourceDetail:'direct',timestamp:m.createdAt,content:m.content})),...options.chatSnapshot.offlineEntries].sort((a,b)=>a.timestamp.localeCompare(b.timestamp)):[],filterTimelineByAllowedSources:entries=>entries,formatTimelineForSummarization:entries=>({eventsText:entries.map(e=>e.content).join('\n'),earliest:entries[0].timestamp,latest:entries.at(-1).timestamp})};
+loaded['./short-term-assembler']={loadNativeTimeline:(id,options)=>options?.chatSnapshot?[...options.chatSnapshot.messages.filter(m=>m.mediaType!=="tool_call").map(m=>({id:m.id,sourceApp:'chat',sourceDetail:'direct',timestamp:m.createdAt,content:m.content})),...options.chatSnapshot.offlineEntries.map(e=>({...e,sourceApp:'chat',sourceDetail:'chat_offline'}))].sort((a,b)=>a.timestamp.localeCompare(b.timestamp)):[],filterTimelineByAllowedSources:entries=>entries,formatTimelineForSummarization:entries=>({eventsText:entries.map(e=>e.content).join('\n'),earliest:entries[0].timestamp,latest:entries.at(-1).timestamp})};
 let modelCalls=0;loaded['./api-helpers']={simpleLLMCall:async()=>{modelCalls++;return {content:'synthetic summary'}}};
 loaded['./settings-storage']={resolveAuxiliaryApiConfig:()=>({id:'mock'})};loaded['./memory-embedding']={};loaded['./core-memory-builder']={maybeRunCoreMemoryPipeline:async()=>{}};
 cache.set('ai_phone_memory_config_v1',JSON.stringify({autoSummarizeEnabled:false,autoBuildCoreEnabled:false,vectorRecallEnabled:false}));
-if(sessionStorage.getItem('memory-reload')){const p=await mem.loadSummaryProgress('a');check(p.batchId==='batch1'&&p.coreCount===1,'lost checkpoint after refresh');check((await mem.loadMemoryEntries('a')).length===2,'lost old/new memories after refresh');finish('PASS '+sessionStorage.getItem('scan'));return;}
+if(sessionStorage.getItem('memory-reload')){
+check(JSON.stringify(await readRows('EditChatDB','messages'))===sessionStorage.getItem('edited-rows'),'edits changed on refresh');
+for(const id of ['editor','retry']){const progress=await mem.loadSummaryProgress(id);check(progress.coreCount===1&&!Object.keys(progress.eventGroups||{}).length,'edit refresh '+id)}
+check((await mem.loadSummaryProgress('offline')).coreCount===1,'offline refresh');const p=await mem.loadSummaryProgress('a');check(p.batchId==='batch1'&&p.coreCount===1,'lost checkpoint after refresh');check((await mem.loadMemoryEntries('a')).length===2,'lost old/new memories after refresh');finish('PASS '+sessionStorage.getItem('scan'));return;}
 // Seed old v3 schema and a core record before running the upgraded implementation.
 await new Promise((resolve,reject)=>{const r=indexedDB.open('ai_phone_memory_db_v1',3);r.onupgradeneeded=()=>r.result.createObjectStore('memories',{keyPath:'id'});r.onsuccess=()=>{const db=r.result,tx=db.transaction('memories','readwrite');tx.objectStore('memories').put({id:'old-core',characterId:'a',type:'core',createdAt:'2000',content:'old core'});tx.oncomplete=()=>{db.close();resolve()};tx.onerror=reject};r.onerror=reject});
 const old=await mem.loadMemoryEntries('a');check(old.length===1&&old[0].id==='old-core','upgrade changed old data');
@@ -212,11 +359,108 @@ await refused(rev.undoReview(cid,await mem.readReview(cid)));
 check(modelCalls===3,'late request');
 check((await summary.runSummarizationPipeline(cid,'A',{oldestFirst:true,expectedOldestIds:['chat:next']})).success,'resume failed');
 check((await summary.previewOldestSummary(cid,'A')).count===0,'pending after resume');
+// Same-origin writes use real IDB commits and the application's summary lock.
+const put=(name,store,rows,context=window)=>new Promise((resolve,reject)=>{
+ const r=context.indexedDB.open(name);r.onsuccess=()=>{const db=r.result,tx=db.transaction(store,'readwrite');
+ for(const row of rows)tx.objectStore(store).put(row);
+ tx.oncomplete=()=>{db.close();resolve()};tx.onabort=reject};r.onerror=reject});
+const balance=async id=>{const s=await summary.inspectTimeSummary(id);return summary.eventBalance(s.progress,s.entries)};
+const offline=require('./chat-offline-storage');
+loaded['./chat-storage'].loadChatSessions=()=>[{id:'off',contactId:'offline'}];
+await put('AiPhoneChatDB','sessions',[{id:'off',contactId:'offline'}]);
+let release;
+loaded['./kv-db'].kvSetAsync=async(key,value)=>{
+ cache.set(key,value);await new Promise(resolve=>release=resolve);
+ await put('AiPhoneKvDB','entries',[{key,value}])};
+const flush=async()=>{release();while(activity.isMemoryChatBusy('offline'))await new Promise(r=>setTimeout(r,5))};
+mem.saveMemoryConfig({...mem.loadMemoryConfig(),autoSummarizeEnabled:true,summarizationEventInterval:10});
+const initialCalls=modelCalls;
+for(let i=0;i<10;i++){
+ const turn=offline.appendChatOfflineTurn({sessionId:'off',userContent:'u',assistantContent:'a',summary:i?'valid':'',summaryTag:'summary'});
+ check(await balance('offline')===i,'early count');
+ await flush();
+ if(!i){check(await balance('offline')===0,'empty');offline.updateChatOfflineTurn('off',turn.id,{summary:'filled'});await flush()}
+ check(await balance('offline')===i+1,'offline count '+i);
+ await Promise.all([summary.maybeRunSummarization('offline','O'),summary.maybeRunSummarization('offline','O')]);
+ check(modelCalls===initialCalls+Number(i===9),'threshold');
+}
+check(await balance('offline')===0,'offline consumption');
+loaded['./chat-storage'].confirmedChatWrites=async()=>true;
+loaded['./chat-db'].chatDb.messages.bulkGet=async ids=>{const rows=await readRows('AiPhoneChatDB','messages');return ids.map(id=>rows.find(m=>m.id===id))};
+for(const id of ['ordinary','native']){
+ await put('AiPhoneChatDB','sessions',[{id,contactId:id}]);
+ for(let i=0;i<5;i++){
+ const ids=['u','a','b'].map(k=>id+i+k);
+ await put('AiPhoneChatDB','messages',ids.map((key,j)=>({id:key,sessionId:id,content:key,role:j?'assistant':'user',createdAt:new Date().toISOString()})),frame.contentWindow);
+ const settle=()=>timelineModule.settlePrivateEvents(id,String(i),ids.slice(0,1),ids.slice(1),()=>true);
+ await Promise.all([settle(),settle()]);
+ check(await balance(id)===2*(i+1),'split bubbles '+id);
+ await summary.maybeRunSummarization(id,id);
+ check(await balance(id)===(i===4?0:2*i+2),'online consumption');
+ }}
+check(modelCalls===initialCalls+3,'online threshold');
+for(const id of ['mixed','legacy']){
+ await put('AiPhoneChatDB','sessions',[{id,contactId:id}]);
+ loaded['./chat-storage'].loadChatSessions=()=>[{id,contactId:id}];
+ const rows=Array.from({length:6},(_,i)=>({id:id+i,sessionId:id,content:'ok',role:i%2?'assistant':'user',createdAt:new Date().toISOString()}));
+ await put('AiPhoneChatDB','messages',rows);
+ if(id==='mixed'){
+  for(let i=0;i<6;i+=2)await timelineModule.settlePrivateEvents(id,String(i),[id+i],[id+(i+1)],()=>true);
+ }else cache.set('ai_phone_mem_evt_count_'+id,'9');
+ const beforeCalls=modelCalls;
+ for(let i=0;i<(id==='mixed'?4:1);i++){
+  offline.appendChatOfflineTurn({sessionId:id,userContent:'u',assistantContent:'a',summary:'ok',summaryTag:'summary'});
+  release();while(activity.isMemoryChatBusy(id))await new Promise(r=>setTimeout(r,5));
+ }
+ check(await balance(id)===10,'mixed or legacy count '+id);
+ await summary.maybeRunSummarization(id,id);await summary.maybeRunSummarization(id,id);
+ check(await balance(id)===0&&modelCalls===beforeCalls+1,'mixed or legacy trigger');
+}
+cache.set('ai_phone_mem_evt_count_legacy','9');
+check(await balance('legacy')===0,'stale KV reused');
+await Promise.all([mem.incrementEventCounter('legacy',2),mem.incrementEventCounter('legacy',3)]);
+check(await balance('legacy')===5,'lost unassigned increments');
+const other={};
+frame.contentWindow.Function('exports','require',sources['./memory-storage'])(other,require);
+await Promise.all([mem.incrementEventCounter('parallel',2),other.incrementEventCounter('parallel',4)]);
+check(await balance('parallel')===6,'two context unassigned increments');
+{
+const sourceId='source-guard';
+const direct=Array.from({length:4},(_,i)=>({id:'d'+i,sourceApp:'chat',sourceDetail:'direct',timestamp:new Date().toISOString(),content:'private'+i}));
+const grouped=Array.from({length:10},(_,i)=>({...direct[0],sourceDetail:'group',id:'g'+i,content:'group'+i}));
+const originalFilter=loaded['./short-term-assembler'].filterTimelineByAllowedSources;
+loaded['./short-term-assembler'].filterTimelineByAllowedSources=(rows,allowed)=>rows.filter(e=>e.sourceDetail!=='group'||allowed.group_chat!==false);
+timelineModule.loadFreshSummaryTimeline=async()=>[...direct,...grouped];
+mem.saveMemoryConfig({...mem.loadMemoryConfig(),shortTermAllowedSources:{group_chat:false}});
+await mem.incrementEventCounter(sourceId,10,'group_chat');
+const startCalls=modelCalls;
+await summary.maybeRunSummarization(sourceId,'group');
+check(modelCalls===startCalls&&await balance(sourceId)===0,'closed group triggered');
+check((await summary.runSummarizationPipeline(sourceId,'group')).success,'private manual');
+check((await mem.loadSummaryProgress(sourceId)).sourceCounts.group_chat===10,'group consumed by private');
+mem.saveMemoryConfig({...mem.loadMemoryConfig(),shortTermAllowedSources:{group_chat:true}});
+check(await balance(sourceId)===10,'missing after reenable');
+await summary.maybeRunSummarization(sourceId,'group');
+await summary.maybeRunSummarization(sourceId,'group');
+check(modelCalls===startCalls+2&&await balance(sourceId)===0,'group not settled once');
+timelineModule.loadFreshSummaryTimeline=originalTimeline;
+loaded['./short-term-assembler'].filterTimelineByAllowedSources=originalFilter;
+}
+const material='moments:post';
+await Promise.all([mem.recordProjectionEvent('weighted',material),mem.recordProjectionEvent('weighted',material)]);
+const frozen=await mem.loadSummaryProgress('weighted');
+check(summary.eventBalance(frozen,[{sourceApp:'moments',id:'post'}])===2,'aggregate weight');
+await other.recordProjectionEvent('weighted',material);
+await mem.saveSummaryProgress({...frozen,processedIds:[material]}, {...entry,id:'weighted-entry',characterId:'weighted',metadata:{summaryMaterialIds:[material]}});
+check(summary.eventBalance(await mem.loadSummaryProgress('weighted'),[{sourceApp:'moments',id:'post'}])===1,'new interaction lost');
+await refused(mem.saveSummaryProgress(frozen));
+check(Object.keys((await mem.loadSummaryProgress('weighted')).eventGroups).length===1,'stale write');
+await testEdits(check,mem,summary,()=>modelCalls);
 sessionStorage.setItem('memory-reload','1');location.reload();
 })().catch(e=>finish('FAIL '+e.message));
 `.replace("MODULES",JSON.stringify(modules));
 new Script(harness);
-fs.writeFileSync(page, "<!doctype html><body>RUNNING<script>" + harness + "</script>");
+fs.writeFileSync(page, "<!doctype html><body>RUNNING<script>" + fs.readFileSync(require.resolve("dexie"),"utf8") + "</script><script>" + harness + "</script>");
 const profile = path.join(scratch, "profile");
 const chromeProcess = spawn(chrome, [
     "--headless", "--disable-gpu", "--disable-background-networking", "--no-first-run",

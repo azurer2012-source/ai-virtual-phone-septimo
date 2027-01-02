@@ -45,11 +45,25 @@ export function pendingSummaryEntries(characterId: string, progress: SummaryProg
         .sort((a, b) => a.timestamp.localeCompare(b.timestamp) || entryKey(a).localeCompare(entryKey(b)));
 }
 
+function eventSource(e: ReturnType<typeof pendingSummaryEntries>[number]) {
+    if (e.sourceApp !== "chat") return e.sourceApp;
+    return e.sourceDetail === "group" || e.groupSessionId ? "group_chat" : "chat";
+}
+
+export function eventBalance(progress: SummaryProgress, entries: ReturnType<typeof pendingSummaryEntries>) {
+    const pending = new Set(entries.map(entryKey));
+    const linked = Object.values(progress.eventGroups || {}).filter(ids => ids.some(id => pending.has(id))).length;
+    const sources = new Set(entries.map(eventSource));
+    const other = Object.entries(progress.sourceCounts || {}).reduce((sum, [source, units]) =>
+        sum + (sources.has(source as ReturnType<typeof eventSource>) ? units : 0), 0);
+    return linked + other + Math.max(0, (progress.unassigned ?? getEventCounter(progress.characterId)) - (progress.frozenEvents || 0));
+}
+
 export function evaluateTimeSummary(progress: SummaryProgress, entries: ReturnType<typeof pendingSummaryEntries>, now = Date.now(), busy = false, latestActivity?: string) {
     if (progress.attempt) return { reason: progress.attempt.error || "上次请求结果未确认，请手动接续前核对记录", nextAt: undefined };
     if (progress.automaticHold) return { reason: progress.automaticHold, nextAt: undefined };
     if (!entries.length) return { reason: "没有待整理的新材料", nextAt: undefined };
-    const start = Date.parse(progress.completedAt || progress.coveredAt || progress.cycleStartedAt || entries[0].timestamp);
+    const start = Date.parse(progress.completedAt || progress.cycleStartedAt || progress.coveredAt || entries[0].timestamp);
     if (!progress.completedAt && !progress.coveredAt && !progress.cycleStartedAt && now - start >= 96 * HOUR) return { reason: "首次待处理材料较早，请先手动接续确认范围", nextAt: undefined };
     if (entries.length < 4) return { reason: "待整理材料不足 4 条", nextAt: undefined };
     if (busy) return { reason: "等待本轮回复与工具链保存完成", nextAt: now + 90000 };
@@ -87,7 +101,13 @@ export async function maybeRunSummarization(characterId: string, characterName: 
         const state = await inspectTimeSummary(characterId);
         if (state.nextAt === undefined) return;
         if (state.nextAt > Date.now()) { wakeMemorySummary(characterId); return; }
-    } else if (getEventCounter(characterId) < config.summarizationEventInterval) return;
+    } else {
+        const progress = await loadSummaryProgress(characterId);
+        if (progress.attempt || progress.automaticHold) return;
+        if ((progress.unassigned ?? getEventCounter(characterId)) + Object.values(progress.sourceCounts || {}).reduce((n, v) => n + v, 0) + Object.keys(progress.eventGroups || {}).length < config.summarizationEventInterval) return;
+        const pending = pendingSummaryEntries(characterId, progress, await loadFreshSummaryTimeline(characterId));
+        if (eventBalance(progress, pending) < config.summarizationEventInterval) return;
+    }
     await runSummarizationPipeline(characterId, characterName, { automatic: true });
 }
 
@@ -104,7 +124,7 @@ export async function runSummarizationPipeline(characterId: string, characterNam
         });
     } finally { summarizingSet.delete(characterId); }
 }
-type SummaryOptions = { force?: boolean; sinceTimestamp?: string; automatic?: boolean; oldestFirst?: boolean; expectedOldestIds?: string[] };
+type SummaryOptions = { force?: boolean; sinceTimestamp?: string; automatic?: boolean; oldestFirst?: boolean; expectedOldestIds?: string[]; expectedPreview?: string };
 
 export function summaryPromptFor(entries: ReturnType<typeof pendingSummaryEntries>, name: string, config: ReturnType<typeof loadMemoryConfig>): string {
     const formatted = formatTimelineForSummarization(entries);
@@ -121,13 +141,19 @@ function oldestBatch(entries: ReturnType<typeof pendingSummaryEntries>, name: st
     }
     return entries.slice(0, low);
 }
+async function previewVersion(batch: ReturnType<typeof pendingSummaryEntries>, total: number, prompt: string) {
+    const data = JSON.stringify([total, prompt, batch.map(e => [entryKey(e), e.timestamp, e.content])]);
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(data));
+    return Array.from(new Uint8Array(digest)).join(".");
+}
+
 export async function previewOldestSummary(characterId: string, name: string) {
     const progress = await loadSummaryProgress(characterId);
     const entries = pendingSummaryEntries(characterId, progress, await loadFreshSummaryTimeline(characterId));
     const config = loadMemoryConfig();
     const templateError = summaryTemplateError(config);
     const batch = templateError ? [] : oldestBatch(entries, name, config);
-    return { ids: batch.map(entryKey), total: entries.length, count: batch.length, earliest: batch[0]?.timestamp, latest: batch.at(-1)?.timestamp,
+    return { version: await previewVersion(batch, entries.length, batch.length ? summaryPromptFor(batch, name, config) : ""), ids: batch.map(entryKey), total: entries.length, count: batch.length, earliest: batch[0]?.timestamp, latest: batch.at(-1)?.timestamp,
         remaining: entries.length - batch.length,
         error: templateError || (entries.length && !batch.length ? "最早的一条完整记录连同提示词已超过约 24000 估算 tokens，无法安全整理；请在原记录处核对，历史未截断或删除" : undefined) };
 }
@@ -147,9 +173,11 @@ async function runLockedSummary(characterId: string, characterName: string, opti
     progress = { ...progress, coveredAt: progress.coveredAt ?? getLastSummarizedTimestamp(characterId) ?? undefined };
     if (await isMemoryChatBusyAcrossTabs(characterId)) return { success: false, error: "请等待本轮回复与工具链保存完成" };
     if (options?.automatic && (!config.autoSummarizeEnabled || progress.attempt || progress.automaticHold)) return { success: false, error: progress.automaticHold || progress.attempt?.error };
-    const consumedCounter = getEventCounter(characterId);
+    const consumedCounter = progress.unassigned ?? getEventCounter(characterId);
     const snapshot = await loadFreshSummaryTimeline(characterId);
     const pending = pendingSummaryEntries(characterId, progress, snapshot);
+    if (options?.automatic && config.summarizationMode !== "time" &&
+        (pending.length < 4 || eventBalance(progress, pending) < config.summarizationEventInterval)) return { success: false };
     if (options?.automatic && config.summarizationMode === "time") {
         const decision = evaluateTimeSummary(progress, pending, Date.now(), false, snapshot.filter(e => e.sourceApp === "chat").at(-1)?.timestamp);
         if (decision.nextAt === undefined || decision.nextAt > Date.now()) return { success: false, error: decision.reason };
@@ -164,13 +192,17 @@ async function runLockedSummary(characterId: string, characterName: string, opti
             .sort((a, b) => a.timestamp.localeCompare(b.timestamp) || entryKey(a).localeCompare(entryKey(b)))
         : pending;
     if (options?.oldestFirst) allEntries = oldestBatch(pending, characterName, config);
+    if (options?.expectedPreview && options.expectedPreview !== await previewVersion(allEntries, pending.length,
+        allEntries.length ? summaryPromptFor(allEntries, characterName, config) : "")) {
+        return { success: false, error: "本批材料或范围已变化，请重新预览确认" };
+    }
     if (options?.expectedOldestIds && JSON.stringify(allEntries.map(entryKey)) !== JSON.stringify(options.expectedOldestIds)) return { success: false, error: "待处理范围已变化，请重新查看本批范围后开始" };
     if (options?.oldestFirst && pending.length && !allEntries.length) return { success: false, error: "最早的一条完整记录连同提示词已超过约 24000 估算 tokens，无法安全整理；历史未截断或删除" };
     // 显式最早批次可消化不足 4 条的尾部；自动及原范围入口保留原限制。
     if (allEntries.length < (options?.oldestFirst ? 1 : 4)) return { success: false, error: allEntries.length ? "事件不足 4 条" : "没有可总结的事件" };
     // 范围重选只有完整覆盖未处理前缀才推进进度；快照冻结后新消息留给下一批。
     const selected = new Set(allEntries.map(entryKey));
-    const continuous = pending.length > 0 && selected.has(entryKey(pending[0])) && pending.every(e => e.timestamp > allEntries.at(-1)!.timestamp || selected.has(entryKey(e)));
+    const continuous = pending.length > 0 && selected.has(entryKey(pending[0])) && pending.every(e => e.timestamp >= allEntries.at(-1)!.timestamp || selected.has(entryKey(e)));
     const formatted = formatTimelineForSummarization(allEntries);
     if (!formatted) return { success: false, error: "格式化事件数据失败" };
 
@@ -258,6 +290,12 @@ async function runLockedSummary(characterId: string, characterName: string, opti
             sourceSessionIds,
         },
     };
+    const fresh = new Map(filterTimelineByAllowedSources(await loadFreshSummaryTimeline(characterId),
+        loadMemoryConfig().shortTermAllowedSources).map(e => [entryKey(e), e]));
+    if (allEntries.some(e => {
+        const current = fresh.get(entryKey(e));
+        return !current || current.content !== e.content || current.timestamp !== e.timestamp;
+    })) return fail("整理期间材料已变化，请核对后手动接续");
     const remaining = pending.filter(e => !selected.has(entryKey(e)));
     const processedIds = [...new Set([...(progress.processedIds || []), ...materialIds])];
     const processedVersions = { ...progress.processedVersions };
@@ -267,7 +305,10 @@ async function runLockedSummary(characterId: string, characterName: string, opti
     const hold = remaining.length && (!options?.automatic || progress.automaticHold)
         ? "仍有早期待处理材料，自动整理已暂停；请主动接续或从最早待处理开始，已保存部分不会重复整理" : undefined;
     const nextProgress: SummaryProgress = {
-        ...progress, processedIds, processedVersions, trackingAfter: progress.processedIds === undefined ? progress.coveredAt : progress.trackingAfter,
+        ...progress,
+        frozenEvents: remaining.length ? consumedCounter : 0,
+        cycleStartedAt: remaining.length ? progress.cycleStartedAt || progress.coveredAt || pending[0]?.timestamp : undefined,
+        processedIds, processedVersions, trackingAfter: progress.processedIds === undefined ? progress.coveredAt : progress.trackingAfter,
         trackingBoundaryIds: progress.processedIds === undefined ? progress.coveredIds : progress.trackingBoundaryIds,
         ...(continuous ? {
             coveredAt,
@@ -280,9 +321,15 @@ async function runLockedSummary(characterId: string, characterName: string, opti
         status: remaining.length ? "本批已保存，剩余 " + remaining.length + " 条待处理；请主动接续" : "总结已保存",
     };
     longTermEntry.metadata = { ...longTermEntry.metadata, batchId, coveredAt, continuous, summaryMaterialIds: materialIds, summaryMaterialHash: materialHash };
-    await saveSummaryProgress(nextProgress, longTermEntry);
+    // Unknown member IDs must not be apportioned by row count. Settle only
+    // sources whose entire eligible range was present in this frozen batch.
+    const coveredSources = new Set(pending.map(eventSource));
+    for (const e of remaining) coveredSources.delete(eventSource(e));
+    const debits = Object.fromEntries(Object.entries(progress.sourceCounts || {})
+        .filter(([source]) => coveredSources.has(source as ReturnType<typeof eventSource>)));
+    await saveSummaryProgress(nextProgress, longTermEntry, continuous && !remaining.length ? consumedCounter : 0, debits);
     // 旧字段仅作兼容镜像；恢复以数据库内与记忆原子提交的进度为准。
-    if (continuous && coveredAt) { setLastSummarizedTimestamp(characterId, coveredAt); consumeEventCounter(characterId, consumedCounter); }
+    if (continuous && coveredAt) { setLastSummarizedTimestamp(characterId, coveredAt); if (!remaining.length) consumeEventCounter(characterId, consumedCounter); }
     try {
         const allLongTerm = await loadMemoryEntriesByType(characterId, "long_term");
         if (allLongTerm.length > config.maxLongTermEntries) {

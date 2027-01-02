@@ -41,7 +41,7 @@ async function run(sources, dexie) {
             "./llm-prompt-assembler":{assemblePromptPayload:()=>[]},
             fixture:{model:async()=>{calls++;await new Promise(resolve=>setTimeout(resolve,10));if(beforeSave)await beforeSave();return answer;}}
         };
-        const mocks={assemblePromptPayload:()=>[],incrementEventCounter(){},maybeRunSummarization:async()=>{}};
+        const mocks={assemblePromptPayload:()=>[],recordProjectionEvent(){},maybeRunSummarization:async()=>{}};
         win.Function(dexie)();
         modules.dexie={default:win.Dexie};
         function load(id){

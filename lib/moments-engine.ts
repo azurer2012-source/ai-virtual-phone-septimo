@@ -46,7 +46,7 @@ import {
     resolveUserIdentity,
 } from "./settings-storage";
 import type { PresetConfig, ApiConfig } from "./settings-types";
-import { loadMemoryConfig, incrementEventCounter } from "./memory-storage";
+import { loadMemoryConfig, recordProjectionEvent } from "./memory-storage";
 import { retrieveCoreMemoriesForPrompt, retrieveMemoriesForPrompt } from "./memory-service";
 import { formatCoreMemories, formatLongTermMemories } from "./memory-injector";
 import { maybeRunSummarization } from "./memory-summarizer";
@@ -404,7 +404,7 @@ async function triggerAIPost(characterId: string, trigger: MomentPostTask["trigg
         }
 
         // Increment event counter for auto-summarization (native data read at summarization time)
-        incrementEventCounter(characterId);
+        await recordProjectionEvent(characterId, "moments:" + post.id);
         maybeRunSummarization(characterId, character.name)
             .catch(err => console.warn("[Moments] Summarization check failed:", err));
 
@@ -903,7 +903,7 @@ async function generateAIComment(post: MomentPost, character: Character): Promis
     }
 
     // Increment event counter for auto-summarization (native data read at summarization time)
-    incrementEventCounter(character.id);
+    await recordProjectionEvent(character.id, "moments:" + post.id);
     maybeRunSummarization(character.id, character.name)
         .catch(err => console.warn("[Moments] Summarization check failed:", err));
 
@@ -1064,7 +1064,7 @@ async function replyToBatch(postId: string, characterId: string, ids: string[]):
         dispatchMomentsUpdated();
 
         // Increment event counter for auto-summarization
-        incrementEventCounter(characterId);
+        await recordProjectionEvent(characterId, "moments:" + postId);
         maybeRunSummarization(characterId, character.name)
             .catch(err => console.warn("[Moments] Summarization check failed:", err));
     }

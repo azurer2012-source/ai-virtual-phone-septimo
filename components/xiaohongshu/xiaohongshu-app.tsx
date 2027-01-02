@@ -28,7 +28,7 @@ import {
 import { getChatImageFromIndexedDB, saveChatImageToIndexedDB } from "@/lib/chat-asset-storage";
 import { loadCharacters } from "@/lib/character-storage";
 import type { Character } from "@/lib/character-types";
-import { incrementEventCounter } from "@/lib/memory-storage";
+import { recordProjectionEvent } from "@/lib/memory-storage";
 import { maybeRunSummarization } from "@/lib/memory-summarizer";
 import { resolveUserIdentity } from "@/lib/settings-storage";
 import { Toggle } from "@/components/ui/form";
@@ -1162,9 +1162,8 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
     }
   }
 
-  function touchCharacterMemory(character: Character) {
-    incrementEventCounter(character.id);
-    maybeRunSummarization(character.id, character.name)
+  function touchCharacterMemory(character: Character, id: string) {
+    recordProjectionEvent(character.id, "xiaohongshu:" + id).then(() => maybeRunSummarization(character.id, character.name))
       .catch(err => console.warn("[Xiaohongshu] Summarization check failed:", err));
   }
 
@@ -1443,7 +1442,7 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
             saved: parsed.saved,
           });
           recordCharacterThreadCommentEvents(character, note, result.note, result.threadComments);
-          touchCharacterMemory(character);
+          touchCharacterMemory(character, "xiaohongshu_comment_" + result.mainComment.id);
         }
         return nextNote;
       });
@@ -1455,7 +1454,7 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
           note: characterPost,
         });
         recordCharacterThreadCommentEvents(character, characterPost, characterPost, characterPost.comments);
-        touchCharacterMemory(character);
+        touchCharacterMemory(character, "xiaohongshu_post_" + characterPost.id);
       }
       current = saveXiaohongshuState({
         ...current,
@@ -1695,7 +1694,7 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
             saved: reaction.saved,
           });
           recordCharacterThreadCommentEvents(character, latestNote, applied.note, applied.threadComments);
-          touchCharacterMemory(character);
+          touchCharacterMemory(character, "xiaohongshu_comment_" + addedComment.id);
         }
         if (reaction.followedAuthor) {
           const followerResult = addFollowersToState(nextAfterCharacter, [makeCharacterAccount(character)], latestNote);
@@ -1706,7 +1705,7 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
               characterName: character.name,
               userDisplayName: latestNote.authorName,
             });
-            touchCharacterMemory(character);
+            touchCharacterMemory(character, "xiaohongshu_follow_user");
           }
         }
         current = saveXiaohongshuState(nextAfterCharacter);
@@ -1886,7 +1885,7 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
               targetComment: userComment,
             });
             recordCharacterThreadCommentEvents(mentionCharacter, latestNote, applied.note, applied.threadComments);
-            touchCharacterMemory(mentionCharacter);
+            touchCharacterMemory(mentionCharacter, "xiaohongshu_reply_" + addedComment.id);
           }
           current = saveXiaohongshuState({
             ...current,
@@ -1918,7 +1917,7 @@ export function XiaohongshuApp({ onClose, onNotice, visible = true, onIdle, onBu
                 targetComment: userComment,
               });
               recordCharacterThreadCommentEvents(character, latestNote, applied.note, applied.threadComments);
-              touchCharacterMemory(character);
+              touchCharacterMemory(character, "xiaohongshu_reply_" + addedComment.id);
             }
             current = saveXiaohongshuState({
               ...current,

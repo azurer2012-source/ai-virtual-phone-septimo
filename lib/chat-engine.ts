@@ -3222,8 +3222,8 @@ async function generateChatCompletionCore(
     // Memory: increment event counter + check if summarization needed (non-blocking)
     (async () => {
         try {
-            incrementEventCounter(character.id); // user message
-            incrementEventCounter(character.id); // AI reply
+            if (options?.ordinaryPrivate) return; // settled after the winning reply is persisted
+            await incrementEventCounter(character.id, 2, "chat");
             await maybeRunSummarization(character.id, character.name);
         } catch (err) {
             console.warn("[ChatEngine] Memory counter/summarization failed:", err);

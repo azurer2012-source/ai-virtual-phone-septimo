@@ -25,12 +25,11 @@ import {
     deleteCharacterMemoriesByType,
     getAllCharacterIdsWithMemories,
     getLastSummarizedTimestamp,
-    getEventCounter,
     getLastCoreSummarizedTimestamp,
 } from "@/lib/memory-storage";
 import { hydrateChatStorage } from "@/lib/chat-storage";
 import { loadNativeTimeline, type NativeTimelineEntry } from "@/lib/short-term-assembler";
-import { inspectTimeSummary, previewOldestSummary, runSummarizationPipeline } from "@/lib/memory-summarizer";
+import { eventBalance, inspectTimeSummary, previewOldestSummary, runSummarizationPipeline } from "@/lib/memory-summarizer";
 import { runCoreMemoryPipeline } from "@/lib/core-memory-builder";
 import { resolveAuxiliaryApiConfig, resolveUserIdentity } from "@/lib/settings-storage";
 import { generateEmbedding, resolveEmbeddingModel } from "@/lib/memory-embedding";
@@ -497,7 +496,7 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
             if (detailCharacterRef.current !== charId) return;
             if (core.status === "fulfilled") setCoreEntries(core.value);
             if (lt.status === "fulfilled") setLongTermEntries(lt.value);
-            if (summary.status === "fulfilled") setSummaryInfo(describeMemorySummary(loadMemoryConfig(), summary.value, lt.status === "fulfilled" ? lt.value : [], getEventCounter(charId)));
+            if (summary.status === "fulfilled") setSummaryInfo(describeMemorySummary(loadMemoryConfig(), summary.value, lt.status === "fulfilled" ? lt.value : [], eventBalance(summary.value.progress, summary.value.entries)));
             else setSummaryInfo({ text: "待整理状态读取失败，请稍后重试", count: 0, canSummarize: false, needsOldest: false });
             const timeline = loadNativeTimeline(charId).slice(-MEMORY_TIMELINE_ENTRY_CAP);
             setShortTermEvents(timeline.filter(e => !(e.sourceApp === "moments" && e.postAuthorType === "user") && !(e.sourceApp === "interview_magazine" && e.sourceDetail === "interview_shared_issue")));
@@ -564,7 +563,7 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
         onNotice?.(msg);
     };
 
-    const handleManualSummarize = async (range: SummarizeRange = "auto", expectedOldestIds?: string[]) => {
+    const handleManualSummarize = async (range: SummarizeRange = "auto", preview?: NonNullable<typeof oldestPreview>) => {
         if (!selectedCharId || summarizing) return;
         setSummarizeRangeOpen(false);
         setSummarizing(true);
@@ -575,7 +574,7 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
             const result = await runSummarizationPipeline(
                 selectedCharId,
                 selectedChar?.name ?? "",
-                range === "oldest" ? { oldestFirst: true, expectedOldestIds } : range === "all" ? { force: true } : sinceTimestamp ? { sinceTimestamp } : undefined,
+                range === "oldest" ? { oldestFirst: true, expectedOldestIds: preview?.ids, expectedPreview: preview?.version } : range === "all" ? { force: true } : sinceTimestamp ? { sinceTimestamp } : undefined,
             );
             if (result.success) {
                 showNotice(result.alreadySaved ? "相同范围已保存，未重复调用" : result.remaining ? `本批已保存，剩余 ${result.remaining} 条，请继续手动接续` : "总结完成");
@@ -911,7 +910,7 @@ export function MemoryBankPage({ view, selectedCharId, onSelectChar, onNotice }:
         title="从最早待处理开始"
         message={"本批 " + oldestPreview.count + " 条，覆盖 " + new Date(oldestPreview.earliest!).toLocaleString() + " 至 " + new Date(oldestPreview.latest!).toLocaleString() + "；保存后剩余 " + oldestPreview.remaining + " 条。本次执行一次总结并新增一条长期记忆；向量及达到阈值的核心提炼仍按原设置调用。剩余批次需你再次操作，不会自动连跑。"}
         icon={Clock} confirmLabel="整理本批"
-        onConfirm={() => { const ids = oldestPreview.ids; setOldestPreview(null); void handleManualSummarize("oldest", ids); }}
+        onConfirm={() => { setOldestPreview(null); void handleManualSummarize("oldest", oldestPreview); }}
         onCancel={() => setOldestPreview(null)} />;
 
     const reviewSheet = review && selectedCharId===review.id && <MemoryReview key={review.id}

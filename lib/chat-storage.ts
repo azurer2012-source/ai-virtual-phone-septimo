@@ -1,11 +1,12 @@
-import { beginMemoryChatActivity } from "./memory-summary-activity";
+import { type ChatReplacement, migrateChatEvents, recordMemoryEvents } from "./memory-storage";
+import { beginMemoryChatActivity, confirmMemoryWrite } from "./memory-summary-activity";
 // lib/chat-storage.ts
 import { parseExcerpt } from "@/lib/reading-excerpt";
 
 import {
     chatDb,
     initChatDb,
-    dbPutMessage as rawPutMessage, dbDeleteMessage, dbDeleteMessagesBySession, dbDeleteMessagesByIds,
+    dbPutMessage as rawPutMessage, dbReplaceChatMessages, dbDeleteMessagesBySession, dbDeleteMessagesByIds,
     dbPutMessages as rawPutMessages, dbPutSessions, dbPutContacts, dbDeleteSession,
     dbReplaceContacts, dbReplaceSessions,
 } from "./chat-db";
@@ -295,6 +296,7 @@ export const CHAT_MESSAGE_PUSHED_EVENT = "chat-message-pushed";
 export const CHAT_MESSAGES_DELETED_EVENT = "chat-messages-deleted";
 export const CHAT_REQUEST_REPLY_EVENT = "chat-request-reply";
 /** 长按编辑整批回复后重建消息：携带新消息与编辑后的原文，供云同步回写。 */
+export const CHAT_EDIT_FAILED_EVENT = "chat-edit-failed";
 export const CHAT_RESPONSE_BATCH_REPLACED_EVENT = "chat-response-batch-replaced";
 
 // ── Media Preview Map ─────────────────────────
@@ -498,7 +500,84 @@ function getNextMessageOrder(sessionId: string): number {
     return maxOrder + 1;
 }
 
+// Keep the chat transaction and the subsequent progress migrations in edit order.
+const editTails = new Map<string, Promise<void>>();
+const pendingMigrations = new Map<string, ChatReplacement[]>();
+// After an abort, intermediate IDs in later optimistic edits were never saved.
+const rollbackIds = new Map<string, Set<string>>();
+function persistEdit(before: ChatMessage[], after: ChatMessage[], rawResponseText?: string) {
+    const { sessionId } = before[0];
+    const session = _sessionsCache.find(s => s.id === sessionId);
+    const owners = session?.isGroup ? session.participantIds || [] : [session?.contactId || sessionId];
+    const finishes = owners.map(id => beginMemoryChatActivity(id, "edit:" + sessionId));
+    const rows = new Map(after.map(m => [m.id, m]));
+    for (const m of updateMessageOrders(sessionId)) rows.set(m.id, m);
+    const oldIds = before.map(m => m.id);
+    const keys = (messages: ChatMessage[]) => messages.filter(m => !m.isRetracted && !m.nativeToolCalls?.length
+        && (m.content?.trim() || m.mediaType) && m.content?.trim() !== "[静默]"
+        && !["tool_notice", "memory_write_request", "tool_call", "tool_result"].includes(m.mediaType || ""))
+        .map(m => "chat:" + m.id);
+    // Group edits regenerate batch IDs. Match successive segments per speaker.
+    const segments = (messages: ChatMessage[], sender: string | undefined) => {
+        const batches = new Map<string, ChatMessage[]>();
+        for (const msg of messages) {
+            if (msg.senderCharacterId !== sender) continue;
+            const batch = msg.responseBatchId || "";
+            if (!batches.has(batch)) batches.set(batch, []);
+            batches.get(batch)!.push(msg);
+        }
+        return [...batches.values()];
+    };
+    const replacements = [...new Set(before.map(m => m.senderCharacterId))].flatMap(sender => {
+        const old = segments(before, sender);
+        const next = segments(after, sender);
+        return old.map((batch, i) => ({
+            oldKeys: keys(batch),
+            newKeys: keys(i === old.length - 1 ? next.slice(i).flat() : next[i] || []),
+        }));
+    });
+    const tail = (editTails.get(sessionId) || Promise.resolve()).then(async () => {
+        const invalid = rollbackIds.get(sessionId);
+        if (invalid || !await dbReplaceChatMessages(oldIds, [...rows.values()])) {
+            const affected = invalid || new Set<string>();
+            for (const id of [...oldIds, ...rows.keys()]) affected.add(id);
+            rollbackIds.set(sessionId, affected);
+            if (editTails.get(sessionId) === tail) {
+                const stored = await chatDb.messages.bulkGet([...affected]);
+                // An edit queued during the read will reconcile the whole chain.
+                if (editTails.get(sessionId) === tail) {
+                    _messagesCache = _messagesCache.filter(m => !affected.has(m.id))
+                        .concat(stored.filter((m): m is ChatMessage => !!m));
+                    rollbackIds.delete(sessionId);
+                    saveChatSessions(_sessionsCache);
+                    window.dispatchEvent(new CustomEvent(CHAT_EDIT_FAILED_EVENT, { detail: { sessionId } }));
+                }
+            }
+        } else {
+            if (rawResponseText !== undefined) dispatchResponseBatchReplaced(sessionId, after, rawResponseText);
+            pendingMigrations.set(sessionId, [...(pendingMigrations.get(sessionId) || []), ...replacements]);
+        }
+        const pending = pendingMigrations.get(sessionId);
+        if (pending) {
+            // Replaying mappings is idempotent if another participant already finished.
+            await Promise.all(owners.map(id => migrateChatEvents(id, pending)));
+            pendingMigrations.delete(sessionId);
+        }
+    }).then(() => finishes.forEach(f => f()), error => {
+        console.warn("[Chat] event migration failed", error);
+        finishes.forEach(f => f(false));
+    }).finally(() => {
+        if (editTails.get(sessionId) === tail) editTails.delete(sessionId);
+    });
+    editTails.set(sessionId, tail);
+}
+
 function reindexSessionMessageOrders(sessionId: string): void {
+    const changed = updateMessageOrders(sessionId);
+    if (changed.length) dbPutMessages(changed);
+}
+
+function updateMessageOrders(sessionId: string): ChatMessage[] {
     const ordered = getSortedSessionMessages(sessionId);
     const changed = new Map<string, ChatMessage>();
 
@@ -507,9 +586,8 @@ function reindexSessionMessageOrders(sessionId: string): void {
         changed.set(msg.id, { ...msg, order: index });
     });
 
-    if (changed.size === 0) return;
-    _messagesCache = _messagesCache.map(msg => changed.get(msg.id) || msg);
-    dbPutMessages([...changed.values()]);
+    if (changed.size) _messagesCache = _messagesCache.map(msg => changed.get(msg.id) || msg);
+    return [...changed.values()];
 }
 
 export function reindexSessionMessageOrdersByTime(sessionId: string): void {
@@ -1447,6 +1525,24 @@ function expandToolExecutionDeleteSet(messages: ChatMessage[]): ChatMessage[] {
     return expanded;
 }
 
+function deleteWithMemoryReceipts(sessionId: string, ids: string[]) {
+    const session = _sessionsCache.find(s => s.id === sessionId);
+    const owners = session?.isGroup ? session.participantIds || [] : [session?.contactId || sessionId];
+    const deletion = dbDeleteMessagesByIds(ids);
+    for (const owner of owners) {
+        const finish = beginMemoryChatActivity(owner);
+        void deletion.then(async saved => {
+            if (!saved) return finish(false);
+            for (const id of ids) {
+                failedWrites.delete(id);
+                confirmMemoryWrite(owner, "chat:" + id);
+            }
+            await recordMemoryEvents(owner, {}, undefined, 0, undefined, ids.map(id => "chat:" + id));
+            finish();
+        }).catch(() => finish(false));
+    }
+}
+
 export function deleteChatMessage(messageId: string) {
     const targetMsg = _messagesCache.find(m => m.id === messageId);
     if (!targetMsg) return;
@@ -1456,7 +1552,7 @@ export function deleteChatMessage(messageId: string) {
     const deletedIds = new Set(deletedMessages.map(message => message.id));
     _messagesCache = _messagesCache.filter(message => !deletedIds.has(message.id));
     syncDeletedResponseBatchMetadata(deletedMessages);
-    dbDeleteMessagesByIds([...deletedIds]);
+    deleteWithMemoryReceipts(sessionId, [...deletedIds]);
 
     // Recalculate the last message for the session to update the preview
     const lastMsg = getLastVisibleSessionMessage(sessionId);
@@ -1492,7 +1588,7 @@ export function deleteChatMessagesFrom(messageId: string) {
 
     _messagesCache = _messagesCache.filter(m => !deletedIdSet.has(m.id));
     syncDeletedResponseBatchMetadata(deletedMessages);
-    dbDeleteMessagesByIds(deletedIds);
+    deleteWithMemoryReceipts(sessionId, deletedIds);
 
     const lastMsg = getLastVisibleSessionMessage(sessionId);
 
@@ -1526,7 +1622,7 @@ export function deleteChatMessagesByIds(sessionId: string, messageIds: string[])
     const deletedIdSet = new Set(deletedIds);
     _messagesCache = _messagesCache.filter(m => m.sessionId !== sessionId || !deletedIdSet.has(m.id));
     syncDeletedResponseBatchMetadata(deletedMessages);
-    dbDeleteMessagesByIds(deletedIds);
+    deleteWithMemoryReceipts(sessionId, deletedIds);
     reindexSessionMessageOrders(sessionId);
 
     const lastMsg = getLastVisibleSessionMessage(sessionId);
@@ -1939,7 +2035,7 @@ export function replaceMessageWithParts(
 
     // Remove original
     _messagesCache.splice(idx, 1);
-    dbDeleteMessage(originalId);
+
 
     // Insert parsed parts at the same position, preserving timestamp
     const newMsgs: ChatMessage[] = [];
@@ -1969,11 +2065,10 @@ export function replaceMessageWithParts(
             senderName: original.senderName,
         };
         _messagesCache.splice(idx + i, 0, newMsg);
-        dbPutMessage(newMsg);
         newMsgs.push(newMsg);
     }
 
-    reindexSessionMessageOrders(original.sessionId);
+    persistEdit([original], newMsgs);
     const newIds = new Set(newMsgs.map(msg => msg.id));
     return getSortedSessionMessages(original.sessionId).filter(msg => newIds.has(msg.id));
 }
@@ -2009,7 +2104,6 @@ export function replaceResponseBatchWithParts(
 
     const deletedIds = batchMessages.map(m => m.id);
     _messagesCache = _messagesCache.filter(m => !deletedIds.includes(m.id));
-    dbDeleteMessagesByIds(deletedIds);
 
     const baseTime = new Date(firstMessage.createdAt).getTime();
     const visibleMessages: ChatMessage[] = parts.map((part, index) => ({
@@ -2063,25 +2157,8 @@ export function replaceResponseBatchWithParts(
     const newMessages = toolCallMessage ? [...visibleMessages, toolCallMessage] : visibleMessages;
 
     _messagesCache.splice(insertIdx, 0, ...newMessages);
-    dbPutMessages(newMessages);
-    reindexSessionMessageOrders(sessionId);
-
-    const lastMsg = getLastVisibleSessionMessage(sessionId);
-    const sessions = loadChatSessions();
-    const sessIdx = sessions.findIndex(s => s.id === sessionId);
-    if (sessIdx !== -1) {
-        if (lastMsg) {
-            sessions[sessIdx].lastMessageId = lastMsg.id;
-            sessions[sessIdx].lastMessagePreview = getChatMessagePreview(lastMsg);
-            sessions[sessIdx].updatedAt = lastMsg.createdAt;
-        } else {
-            sessions[sessIdx].lastMessageId = undefined;
-            sessions[sessIdx].lastMessagePreview = "";
-        }
-        saveChatSessions(sessions);
-    }
-
-    dispatchResponseBatchReplaced(sessionId, newMessages, rawResponseText);
+    persistEdit(batchMessages, newMessages, rawResponseText);
+    saveChatSessions(_sessionsCache);
     return newMessages;
 }
 
@@ -2131,7 +2208,6 @@ export function replaceGroupResponseRound(
 
     const deletedIds = roundMessages.map(m => m.id);
     _messagesCache = _messagesCache.filter(m => !deletedIds.includes(m.id));
-    dbDeleteMessagesByIds(deletedIds);
 
     const baseTime = new Date(firstMessage.createdAt).getTime();
     const newMessages: ChatMessage[] = messages.map((msg, index) => ({
@@ -2162,24 +2238,8 @@ export function replaceGroupResponseRound(
     }));
 
     _messagesCache.splice(insertIdx, 0, ...newMessages);
-    dbPutMessages(newMessages);
-    reindexSessionMessageOrders(sessionId);
-
-    const lastMsg = getLastVisibleSessionMessage(sessionId);
-    const sessions = loadChatSessions();
-    const sessIdx = sessions.findIndex(s => s.id === sessionId);
-    if (sessIdx !== -1) {
-        if (lastMsg) {
-            sessions[sessIdx].lastMessageId = lastMsg.id;
-            sessions[sessIdx].lastMessagePreview = getChatMessagePreview(lastMsg);
-            sessions[sessIdx].updatedAt = lastMsg.createdAt;
-        } else {
-            sessions[sessIdx].lastMessageId = undefined;
-            sessions[sessIdx].lastMessagePreview = "";
-        }
-        saveChatSessions(sessions);
-    }
-
+    persistEdit(roundMessages, newMessages);
+    saveChatSessions(_sessionsCache);
     return newMessages;
 }
 
@@ -2239,20 +2299,33 @@ export function getLatestCharacterStateValues(
 }
 
 // 总结检查必须等待实际聊天落库；保存失败的缓存数据不作为自动总结依据。
-function memoryPersistenceLeases(messages: ChatMessage[]) {
-    const sessions = _sessionsCache;
-    const ids = new Set<string>();
+const pendingWrites = new Map<string, Promise<boolean>>();
+const failedWrites = new Set<string>();
+export async function confirmedChatWrites(ids: string[]) {
+    return (await Promise.all(ids.map(id => pendingWrites.get(id) ?? !failedWrites.has(id)))).every(Boolean);
+}
+
+function trackMemoryWrites(messages: ChatMessage[], write: Promise<boolean>) {
     for (const message of messages) {
-        const session = sessions.find(s => s.id === message.sessionId);
-        for (const id of session?.isGroup ? session.participantIds || [] : [session?.contactId || message.sessionId]) ids.add(id);
+        const session = _sessionsCache.find(s => s.id === message.sessionId);
+        const ids = session?.isGroup ? session.participantIds || [] : [session?.contactId || message.sessionId];
+        const finishes = ids.map(id => beginMemoryChatActivity(id, "chat:" + message.id));
+        pendingWrites.set(message.id, write);
+        void write.then(saved => {
+            if (pendingWrites.get(message.id) !== write) {
+                finishes.forEach(f => f());
+                return;
+            }
+            pendingWrites.delete(message.id);
+            if (saved) failedWrites.delete(message.id);
+            else failedWrites.add(message.id);
+            finishes.forEach(f => f(saved));
+        });
     }
-    return [...ids].map(beginMemoryChatActivity);
 }
 function dbPutMessage(message: ChatMessage): void {
-    const finishes = memoryPersistenceLeases([message]);
-    void rawPutMessage(message).then(saved => finishes.forEach(f => f(saved)));
+    trackMemoryWrites([message], rawPutMessage(message));
 }
 function dbPutMessages(messages: ChatMessage[]): void {
-    const finishes = memoryPersistenceLeases(messages);
-    void rawPutMessages(messages).then(saved => finishes.forEach(f => f(saved)));
+    trackMemoryWrites(messages, rawPutMessages(messages));
 }

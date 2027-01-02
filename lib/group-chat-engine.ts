@@ -268,11 +268,8 @@ function scheduleGroupMemorySummarization(
         const character = chars.find(c => c.id === characterId);
         if (!character) continue;
 
-        for (let i = 0; i < totalNewEvents; i++) {
-            incrementEventCounter(characterId);
-        }
-
-        maybeRunSummarization(characterId, character.name)
+        incrementEventCounter(characterId, totalNewEvents, "group_chat")
+            .then(() => maybeRunSummarization(characterId, character.name))
             .catch(err => console.warn("[GroupChat] Memory counter/summarization failed:", err));
     }
 }

@@ -17,7 +17,7 @@ export function describeMemorySummary(
     if ("templateError" in state && state.templateError) return { text: parts[0] + "；" + state.templateError, count, canSummarize: false, needsOldest: false };
     if (!config.autoSummarizeEnabled) parts.push("自动总结已关闭，仍可手动接续");
     if (blocked || count && config.autoSummarizeEnabled && (config.summarizationMode === "time" || count < 4)) parts.push(state.reason);
-    if (!blocked && count && config.autoSummarizeEnabled && config.summarizationMode !== "time") parts.push(`按事件整理：当前计数 ${eventCounter} / ${config.summarizationEventInterval}`);
+    if (config.summarizationMode !== "time") parts.push(`按事件整理：当前计数 ${eventCounter} / ${config.summarizationEventInterval}`);
     if (count && config.autoSummarizeEnabled && config.summarizationMode === "time" && !blocked && state.nextAt !== undefined) {
         const minutes = Math.ceil((state.nextAt - now) / 60000);
         parts.push(minutes <= 0 ? "已到检查时间" : minutes < 60 ? `约 ${minutes} 分钟后再检查` : minutes < 1440 ? `约 ${Math.ceil(minutes / 60)} 小时后再检查` : `约 ${Math.ceil(minutes / 1440)} 天后再检查`);

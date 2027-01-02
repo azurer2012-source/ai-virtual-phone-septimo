@@ -1,3 +1,4 @@
+import { recordMemoryEvents } from "./memory-storage";
 import { beginMemoryChatActivity } from "./memory-summary-activity";
 import { loadChatSessions, type ChatSession } from "./chat-storage";
 import { formatChatTimestamp } from "./llm-prompt-assembler";
@@ -82,6 +83,11 @@ export function parseChatOfflineTurns(raw: string | null): ChatOfflineTurn[] {
     }
 }
 
+// kvSetAsync updates the synchronous cache before the transaction commits.
+// Keep the last acknowledged membership until both writes have succeeded.
+type OfflineReceipt = { confirmed: Set<string>; tail: Promise<void> };
+const offlineReceipts = new Map<string, OfflineReceipt>();
+
 export function saveChatOfflineTurns(sessionId: string, turns: ChatOfflineTurn[]): void {
     const normalized = turns
         .map(normalizeTurn)
@@ -89,11 +95,28 @@ export function saveChatOfflineTurns(sessionId: string, turns: ChatOfflineTurn[]
         .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
     const session = loadChatSessions().find(s => s.id === sessionId);
     const ids = session?.isGroup ? session.participantIds || [] : [session?.contactId || sessionId];
-    const finishes = ids.map(beginMemoryChatActivity);
-    void kvSetAsync(storageKey(sessionId), JSON.stringify(normalized)).then(
-        () => finishes.forEach(f => f()),
-        () => finishes.forEach(f => f(false)),
-    );
+    const finishes = ids.map(id => beginMemoryChatActivity(id, storageKey(sessionId)));
+    const receipt = offlineReceipts.get(sessionId) ?? {
+        confirmed: new Set(loadChatOfflineTurns(sessionId).filter(t => t.summary.trim()).map(t => t.id)),
+        tail: Promise.resolve(),
+    };
+    offlineReceipts.set(sessionId, receipt);
+    const current = new Set(normalized.filter(t => t.summary.trim()).map(t => t.id));
+    const saved = kvSetAsync(storageKey(sessionId), JSON.stringify(normalized)).then(() => true, () => false);
+    const tail = receipt.tail.then(async () => {
+        if (!await saved) throw Error("线下轮次未保存");
+        if (!session?.isGroup && session?.contactId) {
+            const removed = [...receipt.confirmed].filter(id => !current.has(id)).map(id => "chat:chat_offline_projection_" + id);
+            const added = [...current].filter(id => !receipt.confirmed.has(id));
+            await recordMemoryEvents(session.contactId, Object.fromEntries(added.map(id =>
+                ["offline:" + id, ["chat:chat_offline_projection_" + id]])), undefined, 0, undefined, removed);
+        }
+        receipt.confirmed = current;
+    }).then(() => {
+        if (receipt.tail === tail) offlineReceipts.delete(sessionId);
+        finishes.forEach(f => f());
+    }, () => finishes.forEach(f => f(false)));
+    receipt.tail = tail;
 }
 
 export function clearChatOfflineTurns(sessionId: string): void {

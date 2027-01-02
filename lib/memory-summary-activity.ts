@@ -4,9 +4,14 @@ export function wakeMemorySummary(characterId?: string): void {
     if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent(MEMORY_SUMMARY_WAKE, { detail: { characterId } }));
 }
 const active = new Map<string, number>();
-const failedPersistence = new Set<string>();
+const failedPersistence = new Map<string, Set<string>>();
 export function hasMemoryPersistenceFailure(id: string): boolean { return failedPersistence.has(id); }
-export function beginMemoryChatActivity(characterId: string): (saved?: boolean) => void {
+export function confirmMemoryWrite(characterId: string, writeKey: string) {
+    const failed = failedPersistence.get(characterId);
+    failed?.delete(writeKey);
+    if (!failed?.size) failedPersistence.delete(characterId);
+}
+export function beginMemoryChatActivity(characterId: string, writeKey?: string): (saved?: boolean) => void {
     active.set(characterId, (active.get(characterId) || 0) + 1);
     let release: (() => void) | undefined;
     const completion = new Promise<void>(resolve => { release = resolve; });
@@ -18,7 +23,13 @@ export function beginMemoryChatActivity(characterId: string): (saved?: boolean) 
     return (saved = true) => {
         if (done) return;
         done = true;
-        if (!saved) failedPersistence.add(characterId);
+        if (!saved) {
+            const failed = failedPersistence.get(characterId) ?? new Set<string>();
+            failed.add(writeKey ?? "unknown");
+            failedPersistence.set(characterId, failed);
+        } else if (writeKey) {
+            confirmMemoryWrite(characterId, writeKey);
+        }
         release?.();
         const count = Math.max(0, (active.get(characterId) || 1) - 1);
         if (count) active.set(characterId, count); else active.delete(characterId);

@@ -40,7 +40,7 @@ import { Avatar } from "@/components/ui/primitives";
 import { StoryHtmlRenderer } from "@/components/ui/story-html-renderer";
 import { loadCharacters } from "@/lib/character-storage";
 import { maybeRunSummarization } from "@/lib/memory-summarizer";
-import { incrementEventCounter } from "@/lib/memory-storage";
+import { recordProjectionEvent } from "@/lib/memory-storage";
 import { resolveUserIdentity } from "@/lib/settings-storage";
 import {
   generateStoryCompletion,
@@ -653,8 +653,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
       if (storyCharacter) {
         void (async () => {
           try {
-            incrementEventCounter(characterId);
-            incrementEventCounter(characterId);
+            await recordProjectionEvent(characterId, "story:story_projection_" + assistantMessage.id, 2);
             await maybeRunSummarization(characterId, storyCharacter.name);
           } catch (err) {
             console.warn("[StoryApp] Memory counter/summarization failed:", err);

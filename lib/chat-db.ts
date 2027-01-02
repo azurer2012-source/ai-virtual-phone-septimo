@@ -147,6 +147,21 @@ export async function dbPutMessage(msg: ChatMessage): Promise<boolean> {
     catch (err) { console.warn("[ChatDB] put message failed:", err); return false; }
 }
 
+export async function dbReplaceChatMessages(oldIds: string[], rows: ChatMessage[]): Promise<boolean> {
+    try {
+        await chatDb.transaction("rw", chatDb.messages, async () => {
+            const originals = await chatDb.messages.bulkGet(oldIds);
+            if (originals.some(row => !row)) throw Error("编辑的消息已变化");
+            await chatDb.messages.bulkDelete(oldIds);
+            await chatDb.messages.bulkPut(rows);
+        });
+        return true;
+    } catch (error) {
+        console.warn("[ChatDB] replace failed", error);
+        return false;
+    }
+}
+
 export async function dbPutMessages(msgs: ChatMessage[]): Promise<boolean> {
     try { await chatDb.messages.bulkPut(msgs); return true; }
     catch (err) { console.warn("[ChatDB] bulkPut messages failed:", err); return false; }
@@ -161,8 +176,9 @@ export function dbDeleteMessagesBySession(sessionId: string): void {
         .catch(err => console.warn("[ChatDB] delete session messages failed:", err));
 }
 
-export function dbDeleteMessagesByIds(ids: string[]): void {
-    chatDb.messages.bulkDelete(ids).catch(err => console.warn("[ChatDB] bulkDelete messages failed:", err));
+export async function dbDeleteMessagesByIds(ids: string[]): Promise<boolean> {
+    try { await chatDb.messages.bulkDelete(ids); return true; }
+    catch (err) { console.warn("[ChatDB] bulkDelete messages failed:", err); return false; }
 }
 
 export function dbPutSession(session: ChatSession): void {

@@ -1659,8 +1659,7 @@ export function CoCreateApp({ onClose, onNotice }: CoCreateAppProps) {
         });
         return saved;
       });
-      incrementEventCounter(partner.id);
-      maybeRunSummarization(partner.id, partner.name).catch((summarizeError) => {
+      incrementEventCounter(partner.id, 1, "cocreate").then(() => maybeRunSummarization(partner.id, partner.name)).catch((summarizeError) => {
         console.warn("[cocreate] long-term memory summarization failed", summarizeError);
       });
       setStatus(`已把最近 ${result.messageCount} 条对话总结为一条记忆。`);

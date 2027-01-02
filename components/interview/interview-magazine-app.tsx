@@ -56,7 +56,7 @@ import {
   type InterviewIssue,
   type InterviewMessage,
 } from "@/lib/interview-magazine-types";
-import { incrementEventCounter } from "@/lib/memory-storage";
+import { recordProjectionEvent } from "@/lib/memory-storage";
 import { maybeRunSummarization } from "@/lib/memory-summarizer";
 import { loadUserIdentities, resolveUserIdentity } from "@/lib/settings-storage";
 
@@ -707,7 +707,7 @@ export function InterviewMagazineApp({ onClose }: Props) {
         timestamp: now,
       });
       for (const guest of result.context.guests) {
-        incrementEventCounter(guest.character.id);
+        await recordProjectionEvent(guest.character.id, "interview_magazine:interview_issue_" + issue.id);
         maybeRunSummarization(guest.character.id, guest.character.name).catch((summarizeError) => {
           console.warn("[InterviewMagazine] Summarization check failed:", summarizeError);
         });

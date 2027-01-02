@@ -1,4 +1,5 @@
 "use client";
+import { settleGroupEvents, settlePrivateEvents } from "@/lib/memory-summary-source";
 import { beginMemoryChatActivity } from "@/lib/memory-summary-activity";
 
 import type { Excerpt } from "@/lib/reading-excerpt";
@@ -7,7 +8,7 @@ import { findRenderedText } from "@/lib/find-rendered-text";
 import { useOfflineObStatuses } from './offline-ob-badge';
 
 import { forwardRef, Fragment, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ChatSession, ChatMessage, CHAT_APP_SETTINGS_UPDATED_EVENT, CHAT_INITIAL_VISIBLE_MESSAGE_COUNT, CHAT_LOAD_MORE_MESSAGE_COUNT, CHAT_REQUEST_REPLY_EVENT, loadChatAppSettings, loadChatMessages, loadChatContacts, loadChatSessions, saveChatSessions, pushChatMessage, updateChatMessage, deleteChatMessage, deleteChatMessagesFrom, deleteChatMessagesByIds, retractChatMessage, editChatMessage, updateMessageMediaData, replaceResponseBatchWithParts, replaceGroupResponseRound, isReadingDiscussMessage, isSystemInstructionMessage, createResponseBatchId, createResponseRoundId, getLatestStateValues, getLatestCharacterStateValues, compareChatMessages, isSessionStreamingEnabled } from "@/lib/chat-storage";
+import { ChatSession, ChatMessage, CHAT_EDIT_FAILED_EVENT, CHAT_APP_SETTINGS_UPDATED_EVENT, CHAT_INITIAL_VISIBLE_MESSAGE_COUNT, CHAT_LOAD_MORE_MESSAGE_COUNT, CHAT_REQUEST_REPLY_EVENT, loadChatAppSettings, loadChatMessages, loadChatContacts, loadChatSessions, saveChatSessions, pushChatMessage, updateChatMessage, deleteChatMessage, deleteChatMessagesFrom, deleteChatMessagesByIds, retractChatMessage, editChatMessage, updateMessageMediaData, replaceResponseBatchWithParts, replaceGroupResponseRound, isReadingDiscussMessage, isSystemInstructionMessage, createResponseBatchId, createResponseRoundId, getLatestStateValues, getLatestCharacterStateValues, compareChatMessages, isSessionStreamingEnabled } from "@/lib/chat-storage";
 import { cleanStreamText, splitStreamPreviewSegments, stripLiteralTexts, stripXmlTagBlocks } from "@/lib/stream-preview";
 import type { StateValue } from "@/lib/chat-storage";
 import { addChatFavorite, type FavoriteMessage } from "@/lib/chat-favorites";
@@ -315,6 +316,8 @@ type ActiveGenerationRun = {
 };
 
 type GenerationRunGuard = {
+    memoryOutputs?: string[];
+    groupOutputs?: Map<string, string[]>;
     trace?: ChatDiagnosticTrace;
     signal?: AbortSignal;
     isActive?: () => boolean;
@@ -1173,6 +1176,7 @@ export function ChatRoom({ session, onBack, onDeleted, diagnosticTarget, onDiagn
     // Whether there are unsent user messages waiting for AI generation
     const [desktopSendSequence, markDesktopSend] = useState(0);
     const [pendingGenerate, setPendingGenerate] = useState(false);
+    const editFailureMessage = "编辑未保存，已恢复上次保存的内容。请重试";
     const [chatToast, setChatToast] = useState<string | null>(null);
     const chatToastTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
     // 自动生图失败：弹一次弹窗提示，关掉即消失（同一轮里多张失败只提示第一条）
@@ -2656,6 +2660,9 @@ export function ChatRoom({ session, onBack, onDeleted, diagnosticTarget, onDiagn
                 }, guard);
                 throwIfGenerationStopped(guard);
                 const msg = pushChatMessage(draft);
+                const members = guard?.groupOutputs?.get(responseBatchId) || [];
+                members.push(msg.id);
+                guard?.groupOutputs?.set(responseBatchId, members);
                 imageReplacementTasks.push(scheduleGeneratedImageReplacement(msg, r.characterId, guard));
                 if (attachHere) attachedState = true;
                 savedAnyPart = true;
@@ -2793,6 +2800,16 @@ export function ChatRoom({ session, onBack, onDeleted, diagnosticTarget, onDiagn
             chatToastTimer.current = setTimeout(() => setChatToast(null), duration);
         }
     };
+
+    useEffect(() => {
+        const onEditFailed = (event: Event) => {
+            if ((event as CustomEvent).detail.sessionId !== session.id) return;
+            syncMessagesFromStorage();
+            showChatToast(editFailureMessage, 3500);
+        };
+        window.addEventListener(CHAT_EDIT_FAILED_EVENT, onEditFailed);
+        return () => window.removeEventListener(CHAT_EDIT_FAILED_EVENT, onEditFailed);
+    }, [session.id, syncMessagesFromStorage]);
 
     const showPersistentChatToast = (text: string) => {
         clearTimeout(chatToastTimer.current);
@@ -3104,6 +3121,7 @@ export function ChatRoom({ session, onBack, onDeleted, diagnosticTarget, onDiagn
         const publishVisibleMessage = (entry: { draft: AssistantMessageDraft; afterPublish?: (message: ChatMessage) => void }): ChatMessage => {
             throwIfGenerationStopped(options);
             const msg = pushChatMessage(entry.draft);
+            options?.memoryOutputs?.push(msg.id);
             options?.trace?.linkOutput(msg.id);
             setMessages(prev => [...prev, msg]);
             dispatchVisibleNotice(msg);
@@ -3355,7 +3373,7 @@ export function ChatRoom({ session, onBack, onDeleted, diagnosticTarget, onDiagn
         const generationRun = createGenerationRun(session.id);
         const generationRunId = generationRun.runId;
         const isCurrentGeneration = () => isGenerationRunActive(session.id, generationRunId);
-        const generationGuard: GenerationRunGuard = { signal: generationRun.controller.signal, isActive: isCurrentGeneration };
+        const generationGuard: GenerationRunGuard = { memoryOutputs: [], groupOutputs: new Map(), signal: generationRun.controller.signal, isActive: isCurrentGeneration };
         let trace: ChatDiagnosticTrace | undefined;
         let diagnosticFailed = false;
         let shouldRunDeclineReply = false;
@@ -3403,14 +3421,17 @@ export function ChatRoom({ session, onBack, onDeleted, diagnosticTarget, onDiagn
                     },
                     {
                         signal: generationRun.controller.signal,
+                        skipMemorySummarization: true,
                         appTags: theaterMode ? ["group_chat"] : undefined,
                     },
                 );
                 if (!isCurrentGeneration()) return;
                 await processGroupParts(results, setMessages, generationGuard, roundReasoning, { instantReveal: isSessionStreamingEnabled(session, true) });
+                await settleGroupEvents(session.participantIds || [], history.at(-1), generationGuard.groupOutputs!, isCurrentGeneration);
             } else {
                 let capturedReasoning: string | undefined;
-                trace = startChatDiagnostic(generationRunId, session.id, "online", onlineInputs(history), retryMessageId);
+                const memoryInputs = onlineInputs(history);
+                trace = startChatDiagnostic(generationRunId, session.id, "online", memoryInputs, retryMessageId);
                 generationGuard.trace = trace;
                 const historyJob: import("@/lib/history-window").WindowJob = {};
                 const cr = await generateChatCompletion(
@@ -3448,6 +3469,7 @@ export function ChatRoom({ session, onBack, onDeleted, diagnosticTarget, onDiagn
                 );
                 if (!isCurrentGeneration()) return;
                 const result = await splitAndSaveAIMessages(flattenCompletionResult(cr), { ...generationGuard, trace, reasoningText: capturedReasoning, instantReveal: isSessionStreamingEnabled(session, true) });
+                if (!theaterMode && isCurrentGeneration()) await settlePrivateEvents(session.contactId, generationRunId, memoryInputs, generationGuard.memoryOutputs!, isCurrentGeneration);
                 if(isCurrentGeneration()) historyJob.saved?.();
                 if (!isCurrentGeneration()) return;
                 scheduleFollowUp(session.id, 0, result.stateValues);
@@ -3713,7 +3735,7 @@ export function ChatRoom({ session, onBack, onDeleted, diagnosticTarget, onDiagn
         const generationRun = createGenerationRun(session.id);
         const generationRunId = generationRun.runId;
         const isCurrentGeneration = () => isGenerationRunActive(session.id, generationRunId);
-        const generationGuard: GenerationRunGuard = { signal: generationRun.controller.signal, isActive: isCurrentGeneration };
+        const generationGuard: GenerationRunGuard = { memoryOutputs: [], groupOutputs: new Map(), signal: generationRun.controller.signal, isActive: isCurrentGeneration };
         let trace: ChatDiagnosticTrace | undefined;
         let diagnosticFailed = false;
         let shouldRunDeclineReply = false;
@@ -3798,6 +3820,9 @@ export function ChatRoom({ session, onBack, onDeleted, diagnosticTarget, onDiagn
                             }, generationGuard);
                             throwIfGenerationStopped(generationGuard);
                             const msg = pushChatMessage(draft);
+                            const members = generationGuard.groupOutputs!.get(responseBatchId) || [];
+                            members.push(msg.id);
+                            generationGuard.groupOutputs!.set(responseBatchId, members);
                             streamedImageReplacementTasks.push(scheduleGeneratedImageReplacement(msg, senderInfo.characterId, generationGuard));
                             attachedState = true;
                             savedAnyPart = true;
@@ -3889,6 +3914,7 @@ export function ChatRoom({ session, onBack, onDeleted, diagnosticTarget, onDiagn
                     },
                 }, {
                     signal: generationRun.controller.signal,
+                    skipMemorySummarization: true,
                     appTags: theaterMode ? ["group_chat"] : undefined,
                 });
                 if (!isCurrentGeneration()) return;
@@ -3897,12 +3923,14 @@ export function ChatRoom({ session, onBack, onDeleted, diagnosticTarget, onDiagn
                     throwIfGenerationStopped(generationGuard);
                 }
                 await processGroupParts(results, setMessages, generationGuard, pendingGroupReasoning, { instantReveal: isSessionStreamingEnabled(session, true) });
+                await settleGroupEvents(session.participantIds || [], latestMessages.at(-1), generationGuard.groupOutputs!, isCurrentGeneration);
             } else {
                 let lastSendResult: Awaited<ReturnType<typeof splitAndSaveAIMessages>> | undefined;
                 // 每轮 LLM 调用的思维链，onReasoning 先于该轮 onTextPart 触发
                 let pendingReasoning: string | undefined;
 
-                trace = startChatDiagnostic(generationRunId, session.id, "online", onlineInputs(latestMessages));
+                const memoryInputs = onlineInputs(latestMessages);
+                trace = startChatDiagnostic(generationRunId, session.id, "online", memoryInputs);
                 generationGuard.trace = trace;
                 const historyJob: import("@/lib/history-window").WindowJob = {};
                 const result = await generateChatCompletion(session, latestMessages, {
@@ -3996,6 +4024,8 @@ export function ChatRoom({ session, onBack, onDeleted, diagnosticTarget, onDiagn
                 });
                 if (!isCurrentGeneration()) return;
 
+                if (!theaterMode) await settlePrivateEvents(session.contactId, generationRunId, memoryInputs, generationGuard.memoryOutputs!, isCurrentGeneration);
+                if (!isCurrentGeneration()) return;
                 if (lastSendResult) {
                     historyJob.saved?.();
                     scheduleFollowUp(session.id, 0, lastSendResult.stateValues);
@@ -4704,6 +4734,7 @@ export function ChatRoom({ session, onBack, onDeleted, diagnosticTarget, onDiagn
     };
 
     const handleEditResponseStart = (msg: ChatMessage) => {
+        if (chatToast === editFailureMessage) setChatToast(null);
         if (session.isGroup && msg.responseRoundId && msg.editableResponseText) {
             setEditingMessageId(null);
             setEditingContent("");
